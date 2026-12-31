@@ -1,0 +1,351 @@
+name: Clubok Engine APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Проект
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/klubok/engine
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.klubok.engine'
+            compileSdk 34
+            defaultConfig { applicationId 'com.klubok.engine'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Clubok Engine" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"
+                android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/klubok/engine/MainActivity.java <<'EOF'
+          package com.klubok.engine;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+            WebView web;
+            ServerSocket server;
+            final List<Socket> peers = new CopyOnWriteArrayList<>();
+            final ExecutorService out = Executors.newSingleThreadExecutor();
+
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebChromeClient(new WebChromeClient());
+              web.addJavascriptInterface(this, "Net");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+            }
+            void js(String code) { runOnUiThread(() -> web.evaluateJavascript(code, null)); }
+            void status(String s) { js("netStatus(" + JSONObject.quote(s) + ")"); }
+
+            @JavascriptInterface public void host() {
+              close();
+              new Thread(() -> {
+                try {
+                  server = new ServerSocket(7777);
+                  status("Сервер: " + ip());
+                  while (true) { Socket s = server.accept(); new Thread(() -> read(s, true)).start(); }
+                } catch (Exception e) { status("Сервер остановлен"); }
+              }).start();
+            }
+            @JavascriptInterface public void join(String address) {
+              close();
+              new Thread(() -> {
+                try {
+                  Socket s = new Socket();
+                  s.connect(new InetSocketAddress(address.trim(), 7777), 5000);
+                  status("Подключено");
+                  read(s, false);
+                } catch (Exception e) { status("Не удалось подключиться"); }
+              }).start();
+            }
+            @JavascriptInterface public void send(String m) { out.execute(() -> write(m, null)); }
+
+            void read(Socket s, boolean relay) {
+              peers.add(s);
+              try {
+                BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+                String line;
+                while ((line = r.readLine()) != null) {
+                  final String m = line;
+                  if (relay) out.execute(() -> write(m, s));
+                  js("onNet(" + JSONObject.quote(m) + ")");
+                }
+              } catch (Exception e) { }
+              peers.remove(s);
+            }
+            void write(String m, Socket skip) {
+              for (Socket s : peers) if (s != skip) try {
+                s.getOutputStream().write((m + "\n").getBytes("UTF-8"));
+              } catch (Exception e) { peers.remove(s); }
+            }
+            String ip() throws Exception {
+              for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces()))
+                for (InetAddress a : Collections.list(n.getInetAddresses()))
+                  if (a instanceof Inet4Address && a.isSiteLocalAddress()) return a.getHostAddress();
+              return "нет Wi-Fi";
+            }
+            void close() {
+              try { if (server != null) server.close(); } catch (Exception e) { }
+              for (Socket s : peers) try { s.close(); } catch (Exception e) { }
+              peers.clear();
+            }
+            protected void onDestroy() { close(); super.onDestroy(); }
+          }
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+          <style>
+          body{margin:0;overflow:hidden;background:#1d1838;color:#fff;font:14px sans-serif}
+          canvas#c{width:100vw;height:100vh;display:block;touch-action:none}
+          .bar{position:fixed;left:4px;right:4px;top:4px;display:flex;gap:4px;overflow-x:auto}
+          button,input,select{background:#35295f;color:#fff;border:0;border-radius:6px;padding:8px 10px;white-space:nowrap}
+          #play{background:#e0478c}
+          #props{position:fixed;right:4px;top:48px;width:150px;background:#1d1838dd;padding:6px}
+          #props label{display:flex;justify-content:space-between;margin:2px}#props input{width:70px;padding:4px}
+          .full{position:fixed;inset:46px 0 0;background:#1d1838;display:none}
+          #code{width:100%;height:100%;background:#120f26;color:#aef;font:14px monospace}
+          #pad{position:fixed;bottom:12px;left:12px;right:12px;display:none;justify-content:space-between}
+          #pad button{width:56px;height:56px;margin:2px;opacity:.7}
+          #log{position:fixed;left:6px;top:48px;pointer-events:none;white-space:pre}
+          </style>
+          <canvas id="c"></canvas>
+          <div class="bar">
+            <button onclick="add('box')">+Куб</button><button onclick="add('sphere')">+Шар</button><button onclick="add('cylinder')">+Цилиндр</button>
+            <button onclick="mode()" id="mb">3D</button><button onclick="fps=!fps;this.textContent=fps?'От 1 лица':'От 3 лица'">От 3 лица</button>
+            <button onclick="show('blocks')">Блоки</button><button onclick="show('codeBox')">Lua</button>
+            <button id="play" onclick="toggle()">▶ Играть</button><button onclick="save()">Сохранить</button>
+            <button onclick="Net.host()">Создать сервер</button><input id="ip" placeholder="IP сервера" size="12"><button onclick="Net.join(ip.value)">Войти</button>
+          </div>
+          <div id="props"></div><div id="log"></div>
+          <div id="blocks" class="full"></div>
+          <div id="codeBox" class="full"><textarea id="code" spellcheck="false">-- Пример на Lua в стиле Roblox
+          local p = Instance.new("Part")
+          p.Position = Vector3.new(3, 1, 0)
+          p.Color = Color3.fromRGB(255, 200, 0)
+          p.Touched:Connect(function() print("Монета!") p:Destroy() end)</textarea></div>
+          <div id="pad"><div><button data-k="l">◀</button><button data-k="r">▶</button></div>
+            <div><button data-k="f">▲</button><button data-k="b">▼</button><button data-k="j">⤒</button></div></div>
+          <script src="babylon.js"></script><script src="blockly_compressed.js"></script><script src="blocks_compressed.js"></script>
+          <script src="lua_compressed.js"></script><script src="ru.js"></script><script src="fengari-web.js"></script>
+          <script src="engine.js"></script>
+          EOF
+          cat > app/src/main/assets/engine.js <<'EOF'
+          const $=id=>document.getElementById(id), B=BABYLON;
+          const engine=new B.Engine($('c'),true), scene=new B.Scene(engine);
+          scene.clearColor=new B.Color4(.45,.7,.95,1);
+          new B.HemisphericLight('h',new B.Vector3(.4,1,-.3),scene);
+          const cam=new B.ArcRotateCamera('cam',-Math.PI/2,1.1,18,B.Vector3.Zero(),scene);
+          cam.attachControl($('c'),true);
+          let objs={}, next=1, sel=null, playing=false, is2d=false, fps=false, backup, player, vy=0, ground=false, step, lastNet=0;
+          const keys={}, others={}, me=Math.random().toString(36).slice(2,8);
+
+          function mesh(o){
+            const m=o.shape=='sphere'?B.MeshBuilder.CreateSphere('',{},scene):o.shape=='cylinder'?B.MeshBuilder.CreateCylinder('',{height:1,diameter:1},scene):B.MeshBuilder.CreateBox('',{},scene);
+            m.material=new B.StandardMaterial('',scene); m.oid=o.id; o.m=m; sync(o);
+          }
+          function sync(o){o.m.position.set(o.x,o.y,o.z);o.m.scaling.set(o.sx,o.sy,o.sz);o.m.material.diffuseColor=B.Color3.FromHexString(o.color)}
+          function create(shape,d){const o=Object.assign({id:next++,shape,x:0,y:1,z:0,sx:1,sy:1,sz:1,color:'#8a7dff',anchored:true,vy:0},d);objs[o.id]=o;mesh(o);return o}
+          function remove(id){if(objs[id]){objs[id].m.dispose();delete objs[id]}}
+          function add(s){if(!playing){sel=create(s);props()}}
+          function props(){
+            const p=$('props');p.innerHTML='';p.style.display=sel&&!playing?'block':'none';if(!sel)return;
+            for(const k of ['x','y','z','sx','sy','sz','color','anchored']){
+              const l=document.createElement('label'),i=document.createElement('input');
+              i.type=k=='color'?'color':k=='anchored'?'checkbox':'number';i.step=.5;i.value=sel[k];i.checked=sel[k];
+              i.onchange=()=>{sel[k]=k=='color'?i.value:k=='anchored'?i.checked:+i.value;sync(sel)};
+              l.append(k=='anchored'?'Закреплён':k,i);p.append(l);
+            }
+            const d=document.createElement('button');d.textContent='Удалить';d.onclick=()=>{remove(sel.id);sel=null;props()};p.append(d);
+          }
+          scene.onPointerObservable.add(e=>{if(e.type==B.PointerEventTypes.POINTERTAP&&!playing){const m=e.pickInfo.pickedMesh;sel=m&&objs[m.oid]||null;props()}});
+
+          // Блоки (в духе NewCatroid)
+          const gen=lua.luaGenerator, defs=[];
+          function block(type,msg,inputs,code,hat){
+            const d={type,message0:msg,colour:hat?40:280,args0:inputs.map(n=>({type:'input_value',name:n}))};
+            if(hat){d.message0+=' %'+(inputs.length+1)+' %'+(inputs.length+2);d.args0.push({type:'input_dummy'},{type:'input_statement',name:'DO'})}
+            else{d.previousStatement=d.nextStatement=null;d.inputsInline=true}
+            defs.push(d);
+            gen.forBlock[type]=b=>code(n=>gen.valueToCode(b,n,gen.ORDER_NONE)||'0',hat?gen.statementToCode(b,'DO'):'');
+          }
+          block('part','создать куб x %1 y %2 z %3',['X','Y','Z'],v=>`part=Instance.new("Part")\npart.Position=Vector3.new(${v('X')},${v('Y')},${v('Z')})\n`);
+          block('move','сдвинуть куб на x %1 y %2 z %3',['X','Y','Z'],v=>`if part then local q=part.Position part.Position=Vector3.new(q.X+${v('X')},q.Y+${v('Y')},q.Z+${v('Z')}) end\n`);
+          block('paint','цвет куба R %1 G %2 B %3',['R','G','B'],v=>`if part then part.Color=Color3.fromRGB(${v('R')},${v('G')},${v('B')}) end\n`);
+          block('pause','ждать %1 сек',['T'],v=>`wait(${v('T')})\n`);
+          block('say','показать %1',['T'],v=>`print(${v('T')})\n`);
+          block('send','отправить по сети %1',['T'],v=>`network:Send(${v('T')})\n`);
+          block('touch','когда куба коснулись',[],(v,body)=>`if part then part.Touched:Connect(function()\n${body}end) end\n`,true);
+          block('loop','повторять всегда',[],(v,body)=>`while true do\n${body}wait()\nend\n`,true);
+          Blockly.defineBlocksWithJsonArray(defs);
+          const cat=(name,types)=>({kind:'category',name,contents:types.map(type=>({kind:'block',type}))});
+          const ws=Blockly.inject('blocks',{media:'./',sounds:false,trashcan:true,zoom:{controls:true,pinch:true},toolbox:{kind:'categoryToolbox',contents:[
+            cat('Движок',defs.map(d=>d.type)),cat('Логика',['controls_if','logic_compare','logic_operation','controls_repeat_ext','controls_whileUntil']),
+            cat('Числа',['math_number','math_arithmetic','math_random_int','text']),
+            {kind:'category',name:'Переменные',custom:'VARIABLE'}]}});
+          function show(id){const open=$(id).style.display!='block';$('blocks').style.display=$('codeBox').style.display='none';if(open){$(id).style.display='block';Blockly.svgResize(ws)}}
+
+          // Lua API в стиле Roblox
+          window.E={
+            add:()=>create('box').id,
+            set:(id,k,a,b,c)=>{const o=objs[id];if(!o)return;if(k=='Position'){o.x=a;o.y=b;o.z=c}else if(k=='Size'){o.sx=a;o.sy=b;o.sz=c}else if(k=='Anchored')o.anchored=a;else if(k=='Color')o.color=B.Color3.FromInts(a,b,c).toHexString();sync(o)},
+            get:(id,k)=>objs[id]?objs[id][k]:0,
+            del:remove,
+            log:t=>{$('log').textContent=($('log').textContent+'\n'+t).split('\n').slice(-6).join('\n')},
+            send:t=>Net.send(JSON.stringify({id:me,msg:t}))
+          };
+          const API=`
+          local E=require("js").global.E
+          local tasks,touch,recv,beat={},{},{},{}
+          local function signal(list) return {Connect=function(_,f) list[#list+1]=f end} end
+          Vector3={new=function(x,y,z) return {X=x or 0,Y=y or 0,Z=z or 0} end}
+          Color3={fromRGB=function(r,g,b) return {r,g,b} end}
+          local function part(id)
+            local t={}
+            touch[id]={}
+            return setmetatable({},{__index=function(_,k)
+              if k=="Position" then return Vector3.new(E:get(id,"x"),E:get(id,"y"),E:get(id,"z")) end
+              if k=="Touched" then return signal(touch[id]) end
+              if k=="Destroy" then return function() E:del(id) touch[id]=nil end end
+              return t[k] end,
+            __newindex=function(_,k,v)
+              t[k]=v
+              if k=="Position" or k=="Size" then E:set(id,k,v.X,v.Y,v.Z)
+              elseif k=="Color" then E:set(id,k,v[1],v[2],v[3])
+              elseif k=="Anchored" then E:set(id,k,v) end
+            end})
+          end
+          Instance={new=function() return part(E:add()) end}
+          function print(...) local s={} for i=1,select("#",...) do s[i]=tostring((select(i,...))) end E:log(table.concat(s," ")) end
+          local function run(f,...)
+            local co=coroutine.create(f)
+            local ok,t=coroutine.resume(co,...)
+            if not ok then print(t) elseif coroutine.status(co)~="dead" then tasks[#tasks+1]={co=co,t=t or 0} end
+          end
+          function wait(t) coroutine.yield(t or 0) end
+          task={wait=wait,spawn=run}
+          network={Send=function(_,m) E:send(tostring(m)) end,Received=signal(recv)}
+          local rs={Heartbeat=signal(beat)}
+          game={GetService=function() return rs end}
+          local api={}
+          function api.run(src) local f,err=load(src) if f then run(f) else print(err) end end
+          function api.step(_,dt)
+            for _,f in ipairs(beat) do run(f,dt) end
+            local old=tasks tasks={}
+            for _,c in ipairs(old) do
+              c.t=c.t-dt
+              if c.t>0 then tasks[#tasks+1]=c else
+                local ok,t=coroutine.resume(c.co)
+                if not ok then print(t) elseif coroutine.status(c.co)~="dead" then c.t=t or 0 tasks[#tasks+1]=c end
+              end
+            end
+          end
+          function api.touched(_,id) for _,f in ipairs(touch[id] or {}) do run(f) end end
+          function api.received(_,m) for _,f in ipairs(recv) do run(f,m) end end
+          local g=require("js").global
+          g.L_step=api.step g.L_touched=api.touched g.L_received=api.received
+          g.L_run=function(_,s) api.run(s) end
+          `;
+
+          function toggle(){
+            if(!playing){
+              backup=data(); playing=true; sel=null; props(); $('log').textContent='';
+              $('blocks').style.display=$('codeBox').style.display='none';
+              try{
+                fengari.load(API)();
+                L_run(gen.workspaceToCode(ws)); L_run($('code').value);
+              }catch(e){E.log(e.message)}
+              player=B.MeshBuilder.CreateCapsule('me',{height:1.8,radius:.4},scene);player.position.set(0,3,0);vy=0;
+            }else{
+              playing=false; player.dispose(); load(backup);
+            }
+            $('play').textContent=playing?'■ Стоп':'▶ Играть';$('pad').style.display=playing?'flex':'none';
+          }
+          for(const b of document.querySelectorAll('[data-k]')){b.onpointerdown=()=>keys[b.dataset.k]=1;b.onpointerup=b.onpointercancel=b.onpointerleave=()=>keys[b.dataset.k]=0}
+          const hit=(p,h,w,o)=>Math.abs(p.x-o.x)<(w+o.sx)/2&&Math.abs(p.y-o.y)<(h+o.sy)/2&&Math.abs(p.z-o.z)<(w+o.sz)/2;
+
+          function tick(dt){
+            L_step(dt);
+            const p=player.position, a=cam.alpha;
+            let f=is2d?0:(keys.f||0)-(keys.b||0), r=(keys.r||0)-(keys.l||0);
+            const dx=is2d?r:-Math.cos(a)*f-Math.sin(a)*r, dz=is2d?0:-Math.sin(a)*f+Math.cos(a)*r;
+            const solid=Object.values(objs);
+            for(const [ax,d] of [['x',dx*6*dt],['z',dz*6*dt]]){
+              p[ax]+=d;
+              if(solid.some(o=>hit(p,1.7,.8,o))){solid.filter(o=>hit(p,1.7,.8,o)).forEach(o=>L_touched(o.id));p[ax]-=d}
+            }
+            if(keys.j&&ground)vy=8;
+            vy-=20*dt;p.y+=vy*dt;ground=false;
+            for(const o of Object.values(objs)){
+              if(!o.anchored){o.vy-=20*dt;o.y+=o.vy*dt;if(o.y<o.sy/2){o.y=o.sy/2;o.vy=0}sync(o)}
+              if(hit(p,1.8,.8,o)){p.y=vy<0?o.y+(o.sy+1.8)/2:o.y-(o.sy+1.8)/2;ground=vy<0;vy=0;L_touched(o.id)}
+            }
+            if(p.y<.9){p.y=.9;vy=0;ground=true}
+            cam.target.copyFrom(p);cam.radius=fps&&!is2d?.1:14;player.isVisible=!fps||is2d;
+            lastNet+=dt;if(lastNet>.05){lastNet=0;Net.send(JSON.stringify({id:me,p:[p.x,p.y,p.z]}))}
+          }
+          window.onNet=s=>{
+            let d;try{d=JSON.parse(s)}catch(e){return}
+            if(d.p){
+              if(!others[d.id]){const m=others[d.id]=B.MeshBuilder.CreateCapsule('',{height:1.8,radius:.4},scene);m.material=new B.StandardMaterial('',scene);m.material.diffuseColor=new B.Color3(.9,.25,.5)}
+              others[d.id].position.set(...d.p);
+            }else if(playing)L_received(d.msg);
+          };
+          window.netStatus=s=>E.log(s);
+          function mode(){is2d=!is2d;apply()}
+          function apply(){
+            $('mb').textContent=is2d?'2D':'3D';
+            cam.mode=is2d?1:0;
+            if(is2d){const h=8,w=h*innerWidth/innerHeight;cam.orthoLeft=-w;cam.orthoRight=w;cam.orthoTop=h;cam.orthoBottom=-h;cam.alpha=-Math.PI/2;cam.beta=Math.PI/2;cam.detachControl()}
+            else{cam.beta=1.1;cam.attachControl($('c'),true)}
+          }
+          function data(){return JSON.stringify({is2d,code:$('code').value,blocks:Blockly.serialization.workspaces.save(ws),objs:Object.values(objs).map(({m,...o})=>o)})}
+          function load(s){
+            const d=JSON.parse(s);Object.keys(objs).forEach(remove);
+            d.objs.forEach(o=>{create(o.shape,o);next=Math.max(next,o.id+1)});
+            is2d=d.is2d;apply();$('code').value=d.code;Blockly.serialization.workspaces.load(d.blocks,ws);
+          }
+          function save(){localStorage.clubok=data();E.log('Сохранено')}
+          if(localStorage.clubok)load(localStorage.clubok);else create('box',{y:-.5,sx:30,sz:30,color:'#4caf6a'});
+          engine.runRenderLoop(()=>{if(playing)tick(Math.min(engine.getDeltaTime()/1000,.05));scene.render()});
+          onresize=()=>{engine.resize();apply()};
+          EOF
+      - name: Библиотеки
+        run: |
+          cd app/src/main/assets
+          C=https://cdn.jsdelivr.net/npm
+          for u in babylonjs@7.54.3/babylon.js blockly@11.2.2/blockly_compressed.js blockly@11.2.2/blocks_compressed.js blockly@11.2.2/lua_compressed.js blockly@11.2.2/msg/ru.js blockly@11.2.2/media/sprites.png fengari-web@0.1.4/dist/fengari-web.js; do
+            curl -fsSL -O "$C/$u"
+          done
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClubokEngine
+          path: app/build/outputs/apk/debug/app-debug.apk
