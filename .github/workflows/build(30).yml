@@ -1,0 +1,1576 @@
+name: Clubok Engine APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Проект
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/klubok/engine
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.klubok.engine'
+            compileSdk 34
+            defaultConfig { applicationId 'com.klubok.engine'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.BLUETOOTH"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+            <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+            <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+            <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+            <application android:label="Clubok Engine" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="sensorLandscape"
+                android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/klubok/engine/MainActivity.java <<'EOF'
+          package com.klubok.engine;
+          import android.app.Activity;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.net.wifi.p2p.*;
+          import android.os.*;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import org.json.*;
+          
+          public class MainActivity extends Activity {
+            static class Peer { Closeable c; InputStream in; OutputStream out;
+              Peer(Closeable c, InputStream i, OutputStream o) { this.c = c; in = i; out = o; } }
+            static final UUID ID = UUID.fromString("8c1d2a40-5b7e-4f0a-9b1e-c1ab0c0e0001");
+            WebView web;
+            Closeable server;
+            WifiP2pManager p2p;
+            WifiP2pManager.Channel ch;
+            String pending = "";
+            volatile int gen;
+            int last;
+            final Map<Integer, Peer> peers = new ConcurrentHashMap<>();
+            final ExecutorService out = Executors.newSingleThreadExecutor();
+          
+            protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.setWebChromeClient(new WebChromeClient());
+              web.addJavascriptInterface(this, "Net");
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+              requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT",
+                "android.permission.ACCESS_FINE_LOCATION", "android.permission.NEARBY_WIFI_DEVICES"}, 1);
+            }
+            void js(String code) { runOnUiThread(() -> web.evaluateJavascript(code, null)); }
+            void status(String s) { js("netStatus(" + JSONObject.quote(s) + ")"); }
+          String ip() {
+            try {
+              for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                for (InetAddress addr : Collections.list(ni.getInetAddresses())) {
+                  if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
+                    return addr.getHostAddress();
+                  }
+                }
+              }
+            } catch (Exception e) { }
+            return "неизвестен";
+          }
+          
+            @JavascriptInterface public void host() {
+              close();
+              new Thread(() -> {
+                try {
+                  ServerSocket ss = new ServerSocket(7777);
+                  server = ss;
+                  status("Сервер Wi-Fi: " + ip());
+                  while (true) { Socket s = ss.accept(); add(new Peer(s, s.getInputStream(), s.getOutputStream()), true); }
+                } catch (Exception e) { status("Сервер Wi-Fi остановлен"); }
+              }).start();
+            }
+            @JavascriptInterface public void join(String address) {
+              close();
+              int g = gen;
+              new Thread(() -> {
+                for (int i = 0; i < 5 && g == gen; i++) try {
+                  Socket s = new Socket();
+                  s.connect(new InetSocketAddress(address.trim(), 7777), 4000);
+                  status("Подключено");
+                  add(new Peer(s, s.getInputStream(), s.getOutputStream()), false);
+                  return;
+                } catch (Exception e) { SystemClock.sleep(1500); }
+                status("Не удалось подключиться");
+              }).start();
+            }
+            @JavascriptInterface public void btHost() {
+              close();
+              new Thread(() -> {
+                try {
+                  BluetoothServerSocket ss = BluetoothAdapter.getDefaultAdapter().listenUsingRfcommWithServiceRecord("Clubok", ID);
+                  server = ss;
+                  status("Сервер Bluetooth ждёт игроков");
+                  while (true) { BluetoothSocket s = ss.accept(); add(new Peer(s, s.getInputStream(), s.getOutputStream()), true); }
+                } catch (Exception e) { status("Bluetooth: включите его и дайте разрешение"); }
+              }).start();
+            }
+            @JavascriptInterface public void btList() {
+              try {
+                JSONArray a = new JSONArray();
+                for (BluetoothDevice d : BluetoothAdapter.getDefaultAdapter().getBondedDevices())
+                  a.put(new JSONArray().put(d.getName()).put(d.getAddress()));
+                js("pick('bt'," + a + ")");
+              } catch (Exception e) { status("Bluetooth: включите его и дайте разрешение"); }
+            }
+            @JavascriptInterface public void btJoin(String address) {
+              close();
+              new Thread(() -> {
+                try {
+                  BluetoothSocket s = BluetoothAdapter.getDefaultAdapter().getRemoteDevice(address).createRfcommSocketToServiceRecord(ID);
+                  s.connect();
+                  status("Подключено по Bluetooth");
+                  add(new Peer(s, s.getInputStream(), s.getOutputStream()), false);
+                } catch (Exception e) { status("Не удалось подключиться по Bluetooth"); }
+              }).start();
+            }
+            @JavascriptInterface public void direct() {
+              close();
+              int g = gen;
+              runOnUiThread(() -> {
+                try {
+                  if (p2p == null) {
+                    p2p = (WifiP2pManager) getSystemService(WIFI_P2P_SERVICE);
+                    ch = p2p.initialize(this, getMainLooper(), null);
+                  }
+                  p2p.discoverPeers(ch, null);
+                  status("Wi-Fi Direct: поиск...");
+                  web.postDelayed(() -> {
+                    try {
+                      p2p.requestPeers(ch, list -> {
+                        JSONArray a = new JSONArray();
+                        for (WifiP2pDevice d : list.getDeviceList()) a.put(new JSONArray().put(d.deviceName).put(d.deviceAddress));
+                        js("pick('wd'," + a + ")");
+                      });
+                    } catch (SecurityException e) { status("Нет разрешения Wi-Fi Direct"); }
+                  }, 7000);
+                  poll(g);
+                } catch (Exception e) { status("Wi-Fi Direct недоступен"); }
+              });
+            }
+            void poll(int g) {
+              web.postDelayed(() -> {
+                if (g != gen) return;
+                p2p.requestConnectionInfo(ch, i -> {
+                  if (g != gen) return;
+                  if (i == null || !i.groupFormed) poll(g);
+                  else if (i.isGroupOwner) host();
+                  else join(i.groupOwnerAddress.getHostAddress());
+                });
+              }, 2000);
+            }
+            @JavascriptInterface public void wdJoin(String address) {
+              runOnUiThread(() -> {
+                WifiP2pConfig c = new WifiP2pConfig();
+                c.deviceAddress = address;
+                c.groupOwnerIntent = 0;
+                try { p2p.connect(ch, c, null); } catch (SecurityException e) { status("Нет разрешения Wi-Fi Direct"); }
+              });
+            }
+          
+            void add(Peer p, boolean relay) {
+              int id;
+              synchronized (this) { id = ++last; }
+              peers.put(id, p);
+              new Thread(() -> {
+                try {
+                  BufferedReader r = new BufferedReader(new InputStreamReader(p.in, "UTF-8"));
+                  String line;
+                  while ((line = r.readLine()) != null) {
+                    final String m = line;
+                    if (relay) out.execute(() -> { for (int k : peers.keySet()) if (k != id) write(k, m); });
+                    js("onNet(" + JSONObject.quote(m) + ")");
+                  }
+                } catch (Exception e) { }
+                peers.remove(id);
+              }).start();
+              if (relay) js("onPeer(" + id + ")");
+            }
+            void write(int id, String m) {
+              Peer p = peers.get(id);
+              if (p == null) return;
+              try { p.out.write((m + "\n").getBytes("UTF-8")); p.out.flush(); }
+              catch (Exception e) { peers.remove(id); }
+            }
+            @JavascriptInterface public void send(String m) { out.execute(() -> { for (int k : peers.keySet()) write(k, m); }); }
+            @JavascriptInterface public void sendTo(int id, String m) { out.execute(() -> write(id, m)); }
+          
+            @JavascriptInterface public void saveFile(String data) {
+              pending = data;
+              startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("application/octet-stream").putExtra(Intent.EXTRA_TITLE, "map.clubok"), 2);
+            }
+            @JavascriptInterface public void openFile() {
+              startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 3);
+            }
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (res != RESULT_OK || data == null) return;
+              Uri u = data.getData();
+              try {
+                if (req == 2) try (OutputStream o = getContentResolver().openOutputStream(u, "wt")) {
+                  o.write(pending.getBytes("UTF-8"));
+                  status("Карта сохранена");
+                } else try (InputStream in = getContentResolver().openInputStream(u)) {
+                  Scanner sc = new Scanner(in, "UTF-8").useDelimiter("\\A");
+                  js("openMap(" + JSONObject.quote(sc.hasNext() ? sc.next() : "") + ")");
+                }
+              } catch (Exception e) { status("Ошибка файла"); }
+            }
+            void close() {
+              gen++;
+              try { if (server != null) server.close(); } catch (Exception e) { }
+              for (Peer p : peers.values()) try { p.c.close(); } catch (Exception e) { }
+              peers.clear();
+            }
+            protected void onDestroy() { close(); super.onDestroy(); }
+          }
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+          <style>
+          body{margin:0;overflow:hidden;background:#1d1838;color:#fff;font:14px sans-serif}
+          canvas#c{width:100vw;height:100vh;display:block;touch-action:none}
+          .bar{position:fixed;left:4px;right:4px;top:4px;display:flex;gap:4px;overflow-x:auto}
+          button,input,select{background:#35295f;color:#fff;border:0;border-radius:6px;padding:8px 10px;white-space:nowrap}
+          #play{background:#e0478c}
+          #props{position:fixed;right:4px;top:48px;width:150px;background:#1d1838dd;padding:6px}
+          #props label{display:flex;justify-content:space-between;margin:2px}#props input{width:70px;padding:4px}
+          .full{position:fixed;inset:46px 0 0;background:#1d1838;display:none}
+          #code{width:100%;height:100%;background:#120f26;color:#aef;font:14px monospace}
+          #pad{position:fixed;bottom:12px;left:12px;right:12px;display:none;justify-content:space-between}
+          #pad button{width:56px;height:56px;margin:2px;opacity:.7}
+          #log{position:fixed;left:6px;top:48px;pointer-events:none;white-space:pre}
+          </style>
+          <canvas id="c"></canvas>
+          <div class="bar">
+            <button onclick="add('box')">+Куб</button><button onclick="add('sphere')">+Шар</button><button onclick="add('cylinder')">+Цилиндр</button>
+            <button onclick="mode()" id="mb">3D</button><button onclick="fps=!fps;this.textContent=fps?'От 1 лица':'От 3 лица'">От 3 лица</button>
+            <button onclick="show('blocks')">Блоки</button><button onclick="show('codeBox')">Lua</button>
+            <button id="play" onclick="toggle()">▶ Играть</button><button onclick="save()">Сохранить</button><button onclick="Net.openFile()">Открыть</button>
+            <button onclick="Net.direct()">Wi-Fi Direct</button><button onclick="Net.btHost()">BT сервер</button><button onclick="Net.btList()">BT войти</button>
+            <button onclick="Net.host()">Создать сервер</button><input id="ip" placeholder="IP сервера" size="12"><button onclick="Net.join(ip.value)">Войти</button>
+          </div>
+          <div id="props"></div><div id="log"></div>
+          <div id="blocks" class="full"></div>
+          <div id="codeBox" class="full"><textarea id="code" spellcheck="false">-- Пример на Lua в стиле Roblox
+          local p = Instance.new("Part")
+          p.Position = Vector3.new(3, 1, 0)
+          p.Color = Color3.fromRGB(255, 200, 0)
+          p.Touched:Connect(function() print("Монета!") p:Destroy() end)</textarea></div>
+          <div id="joy" style="position:fixed;left:16px;bottom:16px;width:120px;height:120px;border-radius:60px;background:#fff3;touch-action:none"><div id="knob" style="position:absolute;left:35px;top:35px;width:50px;height:50px;border-radius:25px;background:#e0478c;pointer-events:none"></div></div>
+          <div id="pad" style="left:auto;right:20px;bottom:30px"><button data-k="j" style="width:76px;height:76px;border-radius:38px">Прыжок</button></div>
+          <select id="devs" style="display:none;position:fixed;top:50px;left:30%"></select>
+          <script src="babylon.js"></script><script src="blockly_compressed.js"></script><script src="blocks_compressed.js"></script>
+          <script src="lua_compressed.js"></script><script src="ru.js"></script><script src="fengari-web.js"></script>
+          <script src="engine.js"></script><script src="ext.js"></script><script src="apia.js"></script><script src="b.js"></script><script src="c.js"></script><script src="d.js"></script><script src="e.js"></script><script src="f.js"></script><script src="g.js"></script><script src="i.js"></script><script src="j.js"></script><script src="k.js"></script>
+          EOF
+          cat > app/src/main/assets/engine.js <<'EOF'
+          const $=id=>document.getElementById(id), B=BABYLON;
+          const engine=new B.Engine($('c'),true), scene=new B.Scene(engine);
+          scene.clearColor=new B.Color4(.45,.7,.95,1);
+          new B.HemisphericLight('h',new B.Vector3(.4,1,-.3),scene);
+          const cam=new B.ArcRotateCamera('cam',-Math.PI/2,1.1,18,B.Vector3.Zero(),scene);
+          cam.attachControl($('c'),true);
+          let objs={}, next=1, sel=null, playing=false, is2d=false, fps=false, backup, player, vy=0, ground=false, step, lastNet=0;
+          const keys={}, others={}, me=Math.random().toString(36).slice(2,8);
+
+          function mesh(o){
+            const m=o.shape=='sphere'?B.MeshBuilder.CreateSphere('',{},scene):o.shape=='cylinder'?B.MeshBuilder.CreateCylinder('',{height:1,diameter:1},scene):B.MeshBuilder.CreateBox('',{},scene);
+            m.material=new B.StandardMaterial('',scene); m.oid=o.id; o.m=m; sync(o);
+          }
+          function sync(o){o.m.position.set(o.x,o.y,o.z);o.m.scaling.set(o.sx,o.sy,o.sz);o.m.material.diffuseColor=B.Color3.FromHexString(o.color)}
+          function create(shape,d){const o=Object.assign({id:next++,shape,x:0,y:1,z:0,sx:1,sy:1,sz:1,color:'#8a7dff',anchored:true,vy:0},d);objs[o.id]=o;mesh(o);return o}
+          function remove(id){if(objs[id]){objs[id].m.dispose();delete objs[id]}}
+          function add(s){if(!playing){sel=create(s);props()}}
+          function props(){
+            const p=$('props');p.innerHTML='';p.style.display=sel&&!playing?'block':'none';if(!sel)return;
+            for(const k of ['x','y','z','sx','sy','sz','color','anchored']){
+              const l=document.createElement('label'),i=document.createElement('input');
+              i.type=k=='color'?'color':k=='anchored'?'checkbox':'number';i.step=.5;i.value=sel[k];i.checked=sel[k];
+              i.onchange=()=>{sel[k]=k=='color'?i.value:k=='anchored'?i.checked:+i.value;sync(sel)};
+              l.append(k=='anchored'?'Закреплён':k,i);p.append(l);
+            }
+            const d=document.createElement('button');d.textContent='Удалить';d.onclick=()=>{remove(sel.id);sel=null;props()};p.append(d);
+          }
+          scene.onPointerObservable.add(e=>{if(e.type==B.PointerEventTypes.POINTERTAP&&!playing){const m=e.pickInfo.pickedMesh;sel=m&&objs[m.oid]||null;props()}});
+
+          // Блоки (в духе NewCatroid)
+          const gen=lua.luaGenerator, defs=[];
+          function block(type,msg,inputs,code,hat){
+            const d={type,message0:msg,colour:hat?40:280,args0:inputs.map(n=>({type:'input_value',name:n}))};
+            if(hat){d.message0+=' %'+(inputs.length+1)+' %'+(inputs.length+2);d.args0.push({type:'input_dummy'},{type:'input_statement',name:'DO'})}
+            else{d.previousStatement=d.nextStatement=null;d.inputsInline=true}
+            defs.push(d);
+            gen.forBlock[type]=b=>code(n=>gen.valueToCode(b,n,gen.ORDER_NONE)||'0',hat?gen.statementToCode(b,'DO'):'');
+          }
+          block('part','создать куб x %1 y %2 z %3',['X','Y','Z'],v=>`part=Instance.new("Part")\npart.Position=Vector3.new(${v('X')},${v('Y')},${v('Z')})\n`);
+          block('move','сдвинуть куб на x %1 y %2 z %3',['X','Y','Z'],v=>`if part then local q=part.Position part.Position=Vector3.new(q.X+${v('X')},q.Y+${v('Y')},q.Z+${v('Z')}) end\n`);
+          block('paint','цвет куба R %1 G %2 B %3',['R','G','B'],v=>`if part then part.Color=Color3.fromRGB(${v('R')},${v('G')},${v('B')}) end\n`);
+          block('pause','ждать %1 сек',['T'],v=>`wait(${v('T')})\n`);
+          block('say','показать %1',['T'],v=>`print(${v('T')})\n`);
+          block('send','отправить по сети %1',['T'],v=>`network:Send(${v('T')})\n`);
+          block('touch','когда куба коснулись',[],(v,body)=>`if part then part.Touched:Connect(function()\n${body}end) end\n`,true);
+          block('loop','повторять всегда',[],(v,body)=>`while true do\n${body}wait()\nend\n`,true);
+          Blockly.defineBlocksWithJsonArray(defs);
+          const cat=(name,types)=>({kind:'category',name,contents:types.map(type=>({kind:'block',type}))});
+          const ws=Blockly.inject('blocks',{media:'./',sounds:false,trashcan:true,zoom:{controls:true,pinch:true},toolbox:{kind:'categoryToolbox',contents:[
+            cat('Движок',defs.map(d=>d.type)),cat('Логика',['controls_if','logic_compare','logic_operation','controls_repeat_ext','controls_whileUntil']),
+            cat('Числа',['math_number','math_arithmetic','math_random_int','text']),
+            {kind:'category',name:'Переменные',custom:'VARIABLE'}]}});
+          function show(id){const open=$(id).style.display!='block';$('blocks').style.display=$('codeBox').style.display='none';if(open){$(id).style.display='block';Blockly.svgResize(ws)}}
+
+          // Lua API в стиле Roblox
+          window.E={
+            add:()=>create('box').id,
+            set:(id,k,a,b,c)=>{const o=objs[id];if(!o)return;if(k=='Position'){o.x=a;o.y=b;o.z=c}else if(k=='Size'){o.sx=a;o.sy=b;o.sz=c}else if(k=='Anchored')o.anchored=a;else if(k=='Color')o.color=B.Color3.FromInts(a,b,c).toHexString();sync(o)},
+            get:(id,k)=>objs[id]?objs[id][k]:0,
+            del:remove,
+            log:t=>{$('log').textContent=($('log').textContent+'\n'+t).split('\n').slice(-6).join('\n')},
+            send:t=>Net.send(JSON.stringify({id:me,msg:t}))
+          };
+          const API=`
+          local E=require("js").global.E
+          local tasks,touch,recv,beat={},{},{},{}
+          local function signal(list) return {Connect=function(_,f) list[#list+1]=f end} end
+          Vector3={new=function(x,y,z) return {X=x or 0,Y=y or 0,Z=z or 0} end}
+          Color3={fromRGB=function(r,g,b) return {r,g,b} end}
+          local function part(id)
+            local t={}
+            touch[id]={}
+            return setmetatable({},{__index=function(_,k)
+              if k=="_id" then return id end
+              if k=="Orientation" then return Vector3.new(E:rot(id,"x"),E:rot(id,"y"),E:rot(id,"z")) end
+              if k=="Position" then return Vector3.new(E:get(id,"x"),E:get(id,"y"),E:get(id,"z")) end
+              if k=="Touched" then return signal(touch[id]) end
+              if k=="Destroy" then return function() E:del(id) touch[id]=nil end end
+              return t[k] end,
+            __newindex=function(_,k,v)
+              t[k]=v
+              if k=="Position" or k=="Size" or k=="Orientation" then E:set(id,k,v.X,v.Y,v.Z)
+              elseif k=="Color" then E:set(id,k,v[1],v[2],v[3])
+              elseif k=="Anchored" or k=="Transparency" or k=="CanCollide" or k=="Shape" then E:set(id,k,v) end
+            end})
+          end
+          Instance={new=function() return part(E:add()) end}
+          function print(...) local s={} for i=1,select("#",...) do s[i]=tostring((select(i,...))) end E:log(table.concat(s," ")) end
+          local function run(f,...)
+            local co=coroutine.create(f)
+            local ok,t=coroutine.resume(co,...)
+            if not ok then print(t) elseif coroutine.status(co)~="dead" then tasks[#tasks+1]={co=co,t=t or 0} end
+          end
+          function wait(t) coroutine.yield(t or 0) end
+          task={wait=wait,spawn=run}
+          network={Send=function(_,m) E:send(tostring(m)) end,Received=signal(recv)}
+          local rs={Heartbeat=signal(beat)}
+          game={GetService=function() return rs end}
+          local api={}
+          local no={require=1,package=1,debug=1,load=1,loadfile=1,dofile=1,_G=1,io=1}
+          local env=setmetatable({},{__index=function(_,k) if not no[k] then return _G[k] end end})
+          function api.run(src) local f,err=load(src,"map","t",env) if f then run(f) else print(err) end end
+          function api.step(_,dt)
+            for _,f in ipairs(beat) do run(f,dt) end
+            local old=tasks tasks={}
+            for _,c in ipairs(old) do
+              c.t=c.t-dt
+              if c.t>0 then tasks[#tasks+1]=c else
+                local ok,t=coroutine.resume(c.co)
+                if not ok then print(t) elseif coroutine.status(c.co)~="dead" then c.t=t or 0 tasks[#tasks+1]=c end
+              end
+            end
+          end
+          function api.touched(_,id) for _,f in ipairs(touch[id] or {}) do run(f) end end
+          function api.received(_,m) for _,f in ipairs(recv) do run(f,m) end end
+          local g=require("js").global
+          g.L_step=api.step g.L_touched=api.touched g.L_received=api.received
+          g.L_run=function(_,s) api.run(s) end
+          `;
+
+          function toggle(){
+            if(!playing){
+              backup=data(); playing=true; sel=null; props(); $('log').textContent='';
+              $('blocks').style.display=$('codeBox').style.display='none';
+              try{
+                fengari.load(API)(); fengari.load(API2)(); fengari.load(API3)(); fengari.load(API4)(); fengari.load(API5)(); fengari.load(API6)(); fengari.load(API7)(); fengari.load(API8)(); fengari.load(API9)(); fengari.load(API10)(); fengari.load(API11)(); fengari.load(API12)();
+                L_run(gen.workspaceToCode(ws)); L_run($('code').value);
+              }catch(e){E.log(e.message)}
+              player=B.MeshBuilder.CreateCapsule('me',{height:1.8,radius:.4},scene);player.position.set(0,3,0);vy=0;
+            }else{
+              playing=false; player.dispose(); load(backup);
+            }
+            $('play').textContent=playing?'■ Стоп':'▶ Играть';$('pad').style.display=playing?'flex':'none';
+          }
+          for(const b of document.querySelectorAll('[data-k]')){b.onpointerdown=()=>keys[b.dataset.k]=1;b.onpointerup=b.onpointercancel=b.onpointerleave=()=>keys[b.dataset.k]=0}
+          const hit=(p,h,w,o)=>Math.abs(p.x-o.x)<(w+o.sx)/2&&Math.abs(p.y-o.y)<(h+o.sy)/2&&Math.abs(p.z-o.z)<(w+o.sz)/2;
+
+          function tick(dt){
+            L_step(dt);
+            const p=player.position, a=cam.alpha;
+            let f=is2d?0:(keys.f||0)-(keys.b||0), r=(keys.r||0)-(keys.l||0);
+            const dx=is2d?r:-Math.cos(a)*f-Math.sin(a)*r, dz=is2d?0:-Math.sin(a)*f+Math.cos(a)*r;
+            const solid=Object.values(objs);
+            for(const [ax,d] of [['x',dx*(E.ws??16)*.375*dt],['z',dz*(E.ws??16)*.375*dt]]){
+              p[ax]+=d;
+              if(solid.some(o=>o.CanCollide!==false&&hit(p,1.7,.8,o))){solid.filter(o=>hit(p,1.7,.8,o)).forEach(o=>L_touched(o.id));p[ax]-=d}
+            }
+            if(keys.j&&ground)vy=(E.jp??50)*.16;
+            vy-=(E.g??20)*dt;p.y+=vy*dt;ground=false;
+            for(const o of Object.values(objs)){
+              if(!o.anchored){o.vy-=20*dt;o.y+=o.vy*dt;if(o.y<o.sy/2){o.y=o.sy/2;o.vy=0}sync(o)}
+              if(hit(p,1.8,.8,o)){if(o.CanCollide===false){L_touched(o.id);continue}p.y=vy<0?o.y+(o.sy+1.8)/2:o.y-(o.sy+1.8)/2;ground=vy<0;vy=0;L_touched(o.id)}
+            }
+            if(p.y<.9){p.y=.9;vy=0;ground=true}
+            cam.target.copyFrom(p);cam.radius=fps&&!is2d?.1:14;player.isVisible=!fps||is2d;
+            lastNet+=dt;if(lastNet>.05){lastNet=0;Net.send(JSON.stringify({id:me,p:[p.x,p.y,p.z]}))}
+          }
+          window.onNet=s=>{
+            let d;try{d=JSON.parse(s)}catch(e){return}
+            if(d.p){
+              if(!others[d.id]){const m=others[d.id]=B.MeshBuilder.CreateCapsule('',{height:1.8,radius:.4},scene);m.material=new B.StandardMaterial('',scene);m.material.diffuseColor=new B.Color3(.9,.25,.5)}
+              others[d.id].position.set(...d.p);
+            }else if(playing)L_received(d.msg);
+          };
+          window.netStatus=s=>E.log(s);
+          function mode(){is2d=!is2d;apply()}
+          function apply(){
+            $('mb').textContent=is2d?'2D':'3D';
+            cam.mode=is2d?1:0;
+            if(is2d){const h=8,w=h*innerWidth/innerHeight;cam.orthoLeft=-w;cam.orthoRight=w;cam.orthoTop=h;cam.orthoBottom=-h;cam.alpha=-Math.PI/2;cam.beta=Math.PI/2;cam.detachControl()}
+            else{cam.beta=1.1;cam.attachControl($('c'),true)}
+          }
+          function data(){return JSON.stringify({is2d,code:$('code').value,blocks:Blockly.serialization.workspaces.save(ws),objs:Object.values(objs).map(({m,...o})=>o)})}
+          function load(s){
+            const d=JSON.parse(s);Object.keys(objs).forEach(remove);
+            d.objs.forEach(o=>{create(o.shape,o);next=Math.max(next,o.id+1)});
+            is2d=d.is2d;apply();$('code').value=d.code;Blockly.serialization.workspaces.load(d.blocks,ws);
+          }
+          function save(){localStorage.clubok=data();E.log('Сохранено')}
+          if(localStorage.clubok)load(localStorage.clubok);else create('box',{y:-.5,sx:30,sz:30,color:'#4caf6a'});
+          engine.runRenderLoop(()=>{if(playing)tick(Math.min(engine.getDeltaTime()/1000,.05));scene.render()});
+          onresize=()=>{engine.resize();apply()};
+          EOF
+          cat > app/src/main/assets/ext.js <<'EOF'
+          // Джойстик
+          let jx=0,jy=0;
+          const joy=$('joy'),knob=$('knob');
+          function stick(x,y){jx=x;jy=y;knob.style.left=35+x*35+'px';knob.style.top=35+y*35+'px';keys.r=x;keys.f=-y}
+          function drag(e){const r=joy.getBoundingClientRect();let x=(e.clientX-r.left-60)/50,y=(e.clientY-r.top-60)/50;const l=Math.max(1,Math.hypot(x,y));stick(x/l,y/l)}
+          joy.onpointerdown=e=>{joy.setPointerCapture(e.pointerId);drag(e)};
+          joy.onpointermove=e=>{if(joy.hasPointerCapture(e.pointerId))drag(e)};
+          joy.onpointerup=joy.onpointercancel=()=>stick(0,0);
+          // Полёт в редакторе
+          scene.onBeforeRenderObservable.add(()=>{
+            if(playing)return;
+            if(cam.radius<1)cam.radius=14;
+            if(!jx&&!jy)return;
+            const d=12*Math.min(engine.getDeltaTime()/1000,.05);
+            if(is2d){cam.target.addInPlace(new B.Vector3(jx*d,-jy*d,0));return}
+            const f=cam.target.subtract(cam.position).normalize(), r=B.Vector3.Cross(B.Axis.Y,f).normalize();
+            cam.target.addInPlace(f.scale(-jy*d).add(r.scale(jx*d)));
+          });
+          // Свойства из Lua
+          const set0=E.set;
+          E.set=(id,k,a,b,c)=>{
+            const o=objs[id];if(!o)return;
+            if(k=='Transparency'){o.Transparency=a;o.m.visibility=1-a}
+            else if(k=='CanCollide')o.CanCollide=a;
+            else if(k=='Shape'){o.shape=a.endsWith('Ball')?'sphere':a.endsWith('Cylinder')?'cylinder':'box';o.m.dispose();mesh(o)}
+            else set0(id,k,a,b,c);
+          };
+          const sync0=sync;
+          sync=o=>{sync0(o);o.m.visibility=1-(o.Transparency||0)};
+          // Карты
+          function save(){const d=data();localStorage.clubok=d;Net.saveFile(d)}
+          window.openMap=s=>{
+            try{JSON.parse(s).objs.length}catch(e){return E.log('Это не карта')}
+            if(playing)toggle();
+            sel=null;load(s);props();E.log('Карта загружена');
+          };
+          window.onPeer=id=>{Net.sendTo(id,JSON.stringify({map:playing?backup:data()}));E.log('Игрок подключился, отправляю карту')};
+          const net0=onNet;
+          window.onNet=s=>{let d;try{d=JSON.parse(s)}catch(e){return}d.map?openMap(d.map):net0(s)};
+          window.pick=(kind,list)=>{
+            const s=$('devs');s.innerHTML='';
+            if(!list.length)return E.log(kind=='bt'?'Сначала сопрягите телефоны в настройках':'Никого не найдено');
+            s.add(new Option('Выберите хоста',''));list.forEach(d=>s.add(new Option(d[0],d[1])));
+            s.style.display='block';
+            s.onchange=()=>{s.style.display='none';kind=='bt'?Net.btJoin(s.value):Net.wdJoin(s.value)};
+          };
+          // Roblox API: часть типов, глобалов, библиотек и enum
+          const API2=`
+          local V={}
+          local function vec(x,y,z) return setmetatable({X=x or 0,Y=y or 0,Z=z or 0},V) end
+          V.__add=function(a,b) return vec(a.X+b.X,a.Y+b.Y,a.Z+b.Z) end
+          V.__sub=function(a,b) return vec(a.X-b.X,a.Y-b.Y,a.Z-b.Z) end
+          V.__mul=function(a,b) if type(a)=="number" then a,b=b,a end if type(b)=="number" then return vec(a.X*b,a.Y*b,a.Z*b) end return vec(a.X*b.X,a.Y*b.Y,a.Z*b.Z) end
+          V.__div=function(a,b) return vec(a.X/b,a.Y/b,a.Z/b) end
+          V.__unm=function(a) return vec(-a.X,-a.Y,-a.Z) end
+          V.__eq=function(a,b) return a.X==b.X and a.Y==b.Y and a.Z==b.Z end
+          local M={}
+          function M.Dot(a,b) return a.X*b.X+a.Y*b.Y+a.Z*b.Z end
+          function M.Cross(a,b) return vec(a.Y*b.Z-a.Z*b.Y,a.Z*b.X-a.X*b.Z,a.X*b.Y-a.Y*b.X) end
+          function M.Lerp(a,b,t) return a+(b-a)*t end
+          V.__index=function(v,k)
+            if k=="Magnitude" then return math.sqrt(M.Dot(v,v)) end
+            if k=="Unit" then return v/v.Magnitude end
+            return M[k]
+          end
+          Vector3={new=vec,zero=vec(),one=vec(1,1,1)}
+          Vector2={new=function(x,y) return vec(x,y,0) end}
+          CFrame={new=function(x,y,z) local p=type(x)=="table" and x or vec(x,y,z) return {Position=p} end}
+          local function rgb(r,g,b) return {r,g,b,R=r/255,G=g/255,B=b/255} end
+          Color3={fromRGB=rgb,new=function(r,g,b) return rgb(math.floor((r or 0)*255),math.floor((g or 0)*255),math.floor((b or 0)*255)) end}
+          local bc={["Bright red"]={196,40,28},["Bright blue"]={13,105,172},["Bright yellow"]={245,205,48},White={242,243,243},Black={27,42,53}}
+          BrickColor={new=function(n) local c=bc[n] or {163,162,165} return {Name=n,Color=rgb(c[1],c[2],c[3])} end}
+          Enum=setmetatable({},{__index=function(_,a) return setmetatable({},{__index=function(_,b) return "Enum."..a.."."..b end}) end})
+          math.clamp=function(x,a,b) return math.max(a,math.min(b,x)) end
+          math.sign=function(x) return x>0 and 1 or x<0 and -1 or 0 end
+          math.round=function(x) return math.floor(x+0.5) end
+          math.lerp=function(a,b,t) return a+(b-a)*t end
+          table.find=function(t,v) for i,x in ipairs(t) do if x==v then return i end end end
+          table.clear=function(t) for k in pairs(t) do t[k]=nil end end
+          table.clone=function(t) local c={} for k,v in pairs(t) do c[k]=v end return c end
+          table.create=function(n,v) local t={} for i=1,n do t[i]=v end return t end
+          string.split=function(s,sep) sep=sep or "," local r,i={},1 while true do local a,b=s:find(sep,i,true) if not a or sep=="" then r[#r+1]=s:sub(i) return r end r[#r+1]=s:sub(i,a-1) i=b+1 end end
+          typeof=function(v) return getmetatable(v)==V and "Vector3" or type(v) end
+          warn=function(...) print("⚠",...) end
+          local t0=os.time()
+          tick=function() return os.time() end
+          time=function() return os.time()-t0 end
+          spawn=task.spawn
+          task.delay=function(t,f,...) local a={...} task.spawn(function() wait(t) f(table.unpack(a)) end) end
+          task.defer=function(f,...) task.delay(0,f,...) end
+          delay=task.delay
+          local parts={}
+          local new=Instance.new
+          Instance={new=function() local p=new() parts[#parts+1]=p return p end}
+          workspace={FindFirstChild=function(_,n) for _,p in ipairs(parts) do if p.Name==n then return p end end end,
+            GetChildren=function() return table.clone(parts) end}
+          local get=game.GetService
+          local services={Workspace=workspace,Players={LocalPlayer={Name="Player"}},RunService=get()}
+          game={Workspace=workspace,GetService=function(_,n) return services[n] end}
+          `;
+          EOF
+          cat > app/src/main/assets/apia.js <<'EOF'
+          // Классы Roblox на букву A
+          E.fog=(d,r,g,b)=>{scene.fogMode=B.Scene.FOGMODE_EXP2;scene.fogDensity=d*.15;scene.fogColor=new B.Color3(r/255,g/255,b/255)};
+          E.spin=(id,x,y,z)=>{const o=objs[id];if(o)o.m.rotation.addInPlaceFromFloats(x,y,z)};
+          E.pp=k=>player?player.position[k]:0;
+          const set1=E.set;
+          E.set=(id,k,a,b,c)=>{if(k=='Position'&&objs[id])objs[id].vy=0;set1(id,k,a,b,c)};
+          E.rot=(id,k)=>objs[id]?objs[id].m.rotation[k]*180/Math.PI:0;
+          const set2=E.set;
+          E.set=(id,k,a,b,c)=>{if(k!='Orientation')return set2(id,k,a,b,c);const o=objs[id],r=Math.PI/180;if(o)o.m.rotation.set(a*r,b*r,c*r)};
+          let ac,master,dl,fb,snd={},sid=0;
+          function audio(){
+            if(!ac){
+              ac=new AudioContext();master=ac.createGain();dl=ac.createDelay(2);fb=ac.createGain();fb.gain.value=0;
+              master.connect(ac.destination);master.connect(dl);dl.connect(fb);fb.connect(dl);fb.connect(ac.destination);
+            }
+            ac.resume();return ac;
+          }
+          document.addEventListener('pointerdown',audio);
+          E.tone=(f,v,len,loop)=>{
+            audio();const o=ac.createOscillator(),g=ac.createGain(),n=++sid;
+            o.frequency.value=f;g.gain.value=v*.3;o.connect(g);g.connect(master);o.start();
+            if(!loop)o.stop(ac.currentTime+len);
+            snd[n]=o;return n;
+          };
+          E.hush=n=>{if(snd[n]){snd[n].stop();delete snd[n]}};
+          E.fader=v=>{audio();master.gain.value=v};
+          E.echo=(t,f)=>{audio();dl.delayTime.value=t;fb.gain.value=Math.min(f,.9)};
+          scene.onBeforeRenderObservable.add(()=>{if(!playing&&ac){Object.keys(snd).forEach(E.hush);master.gain.value=1;fb.gain.value=0}});
+          let ws,bq,cp,tg,lfo,depth,pitch=1;
+          function chain(){
+            audio();if(ws)return;
+            ws=ac.createWaveShaper();bq=ac.createBiquadFilter();cp=ac.createDynamicsCompressor();tg=ac.createGain();
+            lfo=ac.createOscillator();depth=ac.createGain();
+            bq.type='lowpass';bq.frequency.value=22000;cp.threshold.value=0;cp.ratio.value=1;depth.gain.value=0;
+            lfo.connect(depth);depth.connect(tg.gain);lfo.start();
+            master.disconnect(ac.destination);
+            master.connect(ws);ws.connect(bq);bq.connect(cp);cp.connect(tg);tg.connect(ac.destination);
+          }
+          let level=-1;
+          E.fx=(kind,a,b)=>{
+            chain();
+            if(kind=='AudioFilter'){bq.frequency.value=a;bq.Q.value=b}
+            else if(kind=='AudioCompressor'){cp.threshold.value=a;cp.ratio.value=b}
+            else if(kind=='AudioTremolo'){lfo.frequency.value=a;depth.gain.value=b/2;tg.gain.value=1-b/2}
+            else if(kind=='AudioPitchShifter')pitch=a;
+            else if(a!=level){level=a;const k=a*50;ws.curve=a>0?Float32Array.from({length:256},(_,i)=>{const x=i/128-1;return (1+k)*x/(1+k*Math.abs(x))}):null}
+          };
+          const tone0=E.tone;
+          E.tone=(f,v,len,loop)=>tone0(f*pitch,v,len,loop);
+          scene.onBeforeRenderObservable.add(()=>{if(!playing&&ws){E.fx('AudioFilter',22000,1);E.fx('AudioCompressor',0,1);E.fx('AudioTremolo',0,0);E.fx('AudioDistortion',0);pitch=1}});
+          let ex;
+          function extra(){
+            chain();if(ex)return;
+            const n=(t,p)=>{const x=ac['create'+t]();for(const k in p)x[k].value=p[k];return x};
+            ex={lo:n('BiquadFilter',{frequency:300}),mid:n('BiquadFilter',{frequency:1500}),hi:n('BiquadFilter',{frequency:4000}),
+              lim:n('DynamicsCompressor',{threshold:0,ratio:1}),em:n('Gain'),rv:ac.createConvolver(),wet:n('Gain',{gain:0})};
+            ex.lo.type='lowshelf';ex.mid.type='peaking';ex.hi.type='highshelf';
+            tg.disconnect();tg.connect(ex.lo);ex.lo.connect(ex.mid);ex.mid.connect(ex.hi);ex.hi.connect(ex.lim);ex.lim.connect(ex.em);ex.em.connect(ac.destination);
+            tg.connect(ex.rv);ex.rv.connect(ex.wet);ex.wet.connect(ex.em);
+            for(const k of ['AudioChorus','AudioFlanger']){
+              const d=ac.createDelay(1),l=n('Oscillator',{frequency:1}),a=n('Gain',{gain:0}),m=n('Gain',{gain:0});
+              d.delayTime.value=k=='AudioChorus'?.025:.004;l.connect(a);a.connect(d.delayTime);l.start();
+              tg.connect(d);d.connect(m);m.connect(ex.em);ex[k]={l,a,m};
+            }
+          }
+          let decay=0;
+          const fx0=E.fx;
+          E.fx=(k,a,b,c)=>{
+            if(!['AudioReverb','AudioEqualizer','AudioLimiter','AudioChorus','AudioFlanger','AudioEmitter'].includes(k))return fx0(k,a,b);
+            extra();
+            if(k=='AudioEqualizer'){ex.lo.gain.value=a;ex.mid.gain.value=b;ex.hi.gain.value=c}
+            else if(k=='AudioLimiter'){ex.lim.threshold.value=a;ex.lim.ratio.value=b}
+            else if(k=='AudioEmitter')ex.em.gain.value=a;
+            else if(k=='AudioReverb'){
+              ex.wet.gain.value=b;
+              if(a!=decay){decay=a;const len=Math.max(1,ac.sampleRate*Math.min(a,5)|0),buf=ac.createBuffer(1,len,ac.sampleRate),x=buf.getChannelData(0);
+                for(let i=0;i<len;i++)x[i]=(Math.random()*2-1)*(1-i/len)**3;ex.rv.buffer=buf}
+            }else{ex[k].l.frequency.value=a;ex[k].a.gain.value=b*(k=='AudioChorus'?.005:.003);ex[k].m.gain.value=c}
+          };
+          E.dist=(x,y,z)=>player?Math.hypot(player.position.x-x,player.position.y-y,player.position.z-z):0;
+          scene.onBeforeRenderObservable.add(()=>{if(!playing&&ex){E.fx('AudioEqualizer',0,0,0);E.fx('AudioLimiter',0,1);E.fx('AudioEmitter',1);ex.wet.gain.value=ex.AudioChorus.m.gain.value=ex.AudioFlanger.m.gain.value=0}});
+          let an,ear=null;
+          E.level=peak=>{
+            audio();if(!an){an=ac.createAnalyser();an.fftSize=512;master.connect(an)}
+            const x=new Float32Array(512);an.getFloatTimeDomainData(x);
+            return peak?x.reduce((m,v)=>Math.max(m,Math.abs(v)),0):Math.sqrt(x.reduce((t,v)=>t+v*v,0)/512);
+          };
+          E.ear=(x,y,z)=>{ear={x,y,z}};
+          const dist0=E.dist;
+          E.dist=(x,y,z)=>ear?Math.hypot(ear.x-x,ear.y-y,ear.z-z):dist0(x,y,z);
+          scene.onBeforeRenderObservable.add(()=>{if(!playing)ear=null});
+          scene.onBeforeRenderObservable.add(()=>{if(!playing)scene.fogMode=0});
+          const API3=`
+          local E=require("js").global.E
+          local basePart=Instance.new
+          local live={}
+          local character={ClassName="Model",Name="Player"}
+          local function alive(o) return o and not o.gone end
+          local function object(class)
+            local o={ClassName=class,Name=class,Enabled=true}
+            function o.IsA(_,c) return c==class or c=="Instance" or (c=="Accoutrement" and class=="Accessory") end
+            function o.Destroy() o.gone=true o.Parent=nil end
+            return o
+          end
+          local make={}
+          function make.Actor() end
+          function make.Accessory() end
+          function make.Accoutrement() end
+          function make.Atmosphere(o) o.Density=0.3 o.Color=Color3.fromRGB(199,199,199) end
+          function make.Attachment(o)
+            o.Position=Vector3.zero
+            setmetatable(o,{__index=function(_,k)
+              if k=="WorldPosition" then return o.Parent and o.Parent.Position+o.Position or o.Position end
+            end})
+          end
+          function make.AlignPosition(o) o.MaxVelocity=10 end
+          function make.AngularVelocity(o) o.AngularVelocity=Vector3.zero end
+          CFrame.Angles=function(x,y,z) return {Position=Vector3.zero,Orientation=Vector3.new(math.deg(x),math.deg(y),math.deg(z))} end
+          function make.AlignOrientation(o) o.MaxAngularVelocity=5 end
+          function make.Animation(o) o.Keyframes={} end
+          function make.AnimationController() end
+          function make.Animator(o)
+            function o.LoadAnimation(_,anim)
+              local t=object("AnimationTrack")
+              t.animator,t.anim,t.Speed,t.IsPlaying,t.Looped=o,anim,1,false,false
+              function t.Play()
+                local p=o.Parent
+                if p and p.ClassName=="AnimationController" then p=p.Parent end
+                if p and p._id then t.part,t.pos,t.rot,t.time,t.IsPlaying=p,p.Position,p.Orientation,0,true end
+              end
+              function t.Stop() t.IsPlaying=false end
+              function t.AdjustSpeed(_,v) t.Speed=v end
+              live[#live+1]=t
+              return t
+            end
+          end
+          function make.AudioPlayer(o)
+            o.Volume,o.Frequency,o.TimeLength,o.Looping,o.IsPlaying=1,440,1,false,false
+            function o.Stop() if o.id then E:hush(o.id) o.id=nil end o.IsPlaying=false end
+            function o.Play() o.Stop() o.id=E:tone(o.Frequency,o.Volume,o.TimeLength,o.Looping) o.IsPlaying=true end
+          end
+          function make.AudioFader(o) o.Volume=1 end
+          function make.AudioEcho(o) o.DelayTime,o.Feedback=0.3,0.5 end
+          function make.AudioFilter(o) o.Frequency,o.Q=2000,1 end
+          function make.AudioCompressor(o) o.Threshold,o.Ratio=-24,4 end
+          function make.AudioTremolo(o) o.Frequency,o.Depth=5,0.5 end
+          function make.AudioPitchShifter(o) o.Pitch=1.25 end
+          function make.AudioDistortion(o) o.Level=0.5 end
+          function make.AudioReverb(o) o.DecayTime,o.WetLevel=1.5,0.5 end
+          function make.AudioEqualizer(o) o.LowGain,o.MidGain,o.HighGain=0,0,0 end
+          function make.AudioLimiter(o) o.MaxLevel=-6 end
+          function make.AudioChorus(o) o.Rate,o.Depth,o.Mix=1.5,0.5,0.5 end
+          function make.AudioFlanger(o) o.Rate,o.Depth,o.Mix=0.3,0.8,0.5 end
+          function make.AudioEmitter() end
+          function make.AudioAnalyzer(o)
+            setmetatable(o,{__index=function(_,k)
+              if k=="RmsLevel" then return E:level(false) end
+              if k=="PeakLevel" then return E:level(true) end
+            end})
+          end
+          function make.AudioListener() end
+          function make.AnimationConstraint() end
+          function make.AccessoryDescription(o) o.AssetId,o.Order,o.IsLayered=0,0,false end
+          Instance={new=function(class,parent)
+            local o
+            if class=="Part" then o=basePart() o.ClassName="Part" o.Name="Part"
+            elseif make[class] then o=object(class) make[class](o) live[#live+1]=o
+            else warn("Класс пока не поддерживается: "..tostring(class)) return nil end
+            if parent then o.Parent=parent end
+            return o
+          end}
+          game:GetService("RunService").Heartbeat:Connect(function(dt)
+            for _,o in ipairs(live) do
+              local c=o.ClassName
+              if not alive(o) then
+              elseif c=="Atmosphere" and o.Parent then
+                E:fog(o.Density,o.Color[1],o.Color[2],o.Color[3])
+              elseif c=="AlignPosition" and o.Enabled and o.Attachment0 and o.Attachment0.Parent then
+                local p=o.Attachment0.Parent
+                local goal=o.Attachment1 and o.Attachment1.WorldPosition or o.Position
+                if goal then
+                  local d=goal-p.Position
+                  local m=d.Magnitude
+                  if m>0 then p.Position=p.Position+d*math.min(1,o.MaxVelocity*dt/m) end
+                end
+              elseif c=="AngularVelocity" and o.Enabled and o.Attachment0 and o.Attachment0.Parent then
+                local v=o.AngularVelocity
+                E:spin(o.Attachment0.Parent._id,v.X*dt,v.Y*dt,v.Z*dt)
+              elseif c=="AlignOrientation" and o.Enabled and o.Attachment0 and o.Attachment0.Parent then
+                local p=o.Attachment0.Parent
+                local goal=o.Attachment1 and o.Attachment1.Parent and o.Attachment1.Parent.Orientation or o.CFrame and o.CFrame.Orientation
+                if goal then
+                  local d=goal-p.Orientation
+                  d=Vector3.new((d.X+180)%360-180,(d.Y+180)%360-180,(d.Z+180)%360-180)
+                  local m=d.Magnitude
+                  if m>0 then p.Orientation=p.Orientation+d*math.min(1,math.deg(o.MaxAngularVelocity)*dt/m) end
+                end
+              elseif c=="AnimationTrack" and o.IsPlaying then
+                local k=o.anim.Keyframes
+                local len=#k>0 and k[#k].Time or 0
+                o.time=o.time+dt*o.Speed
+                if o.time>=len then
+                  if o.Looped and len>0 then o.time=o.time%len else o.time,o.IsPlaying=len,false end
+                end
+                local a={Time=0}
+                for _,b in ipairs(k) do
+                  if o.time<=b.Time then
+          local f=b.Time>a.Time and (o.time-a.Time)/(b.Time-a.Time) or 1
+          local function mix(key) local x,y=a[key] or Vector3.zero,b[key] or Vector3.zero return x+(y-x)*f end
+          o.part.Position=o.pos+mix("Position")
+          o.part.Orientation=o.rot+mix("Orientation")
+          break
+                  end
+                  a=b
+                end
+              elseif c=="AudioFader" then E:fader(o.Volume)
+              elseif c=="AudioEcho" then E:echo(o.DelayTime,o.Feedback)
+              elseif c=="AudioFilter" then E:fx(c,o.Frequency,o.Q)
+              elseif c=="AudioCompressor" then E:fx(c,o.Threshold,o.Ratio)
+              elseif c=="AudioTremolo" then E:fx(c,o.Frequency,o.Depth)
+              elseif c=="AudioPitchShifter" then E:fx(c,o.Pitch)
+              elseif c=="AudioDistortion" then E:fx(c,o.Level)
+              elseif c=="AudioReverb" then E:fx(c,o.DecayTime,o.WetLevel)
+              elseif c=="AudioEqualizer" then E:fx(c,o.LowGain,o.MidGain,o.HighGain)
+              elseif c=="AudioLimiter" then E:fx(c,o.MaxLevel,20)
+              elseif c=="AudioChorus" or c=="AudioFlanger" then E:fx(c,o.Rate,o.Depth,o.Mix)
+              elseif c=="AudioEmitter" and o.Parent and o.Parent.Position then
+                local p=o.Parent.Position
+                E:fx(c,1/(1+E:dist(p.X,p.Y,p.Z)/8))
+              elseif c=="AudioListener" and o.Parent and o.Parent.Position then
+                local p=o.Parent.Position
+                E:ear(p.X,p.Y,p.Z)
+              elseif c=="AnimationConstraint" and o.Enabled and o.Attachment0 and o.Attachment1 and o.Attachment1.Parent then
+                o.Attachment1.Parent.Position=o.Attachment0.WorldPosition-o.Attachment1.Position
+              elseif (c=="Accessory" or c=="Accoutrement") and o.Parent==character and o.Handle then
+                o.Handle.CanCollide=false
+                o.Handle.Position=Vector3.new(E:pp("x"),E:pp("y")+1.2,E:pp("z"))
+              end
+            end
+          end)
+          local get=game.GetService
+          local analytics={LogCustomEvent=function(_,player,name,value) print("Событие:",name,value or "") end}
+          local players=get(game,"Players")
+          players.LocalPlayer.Character=character
+          function game.GetService(self,n)
+            if n=="AnalyticsService" then return analytics end
+            if n=="Lighting" then return {ClassName="Lighting"} end
+            return get(self,n)
+          end
+          game.Lighting={ClassName="Lighting"}
+          `;
+          EOF
+          cat > app/src/main/assets/b.js <<'EOF'
+          // Классы B–Z
+          const fxs={},white=new B.RawTexture(new Uint8Array([255,255,255,255]),1,1,5,scene);
+          E.stat=(s,j)=>{E.ws=s;E.jp=j};
+          E.light=(n,id,range,bright,r,g,b)=>{
+            const o=objs[id];if(!o)return;const l=fxs[n]||(fxs[n]=new B.PointLight('',o.m.position,scene));
+            l.position.copyFrom(o.m.position);l.range=range;l.intensity=bright;l.diffuse=new B.Color3(r/255,g/255,b/255);
+          };
+          E.particles=(n,id,kind,on)=>{
+            const o=objs[id];if(!o)return;let p=fxs[n];
+            if(!p){
+              p=fxs[n]=new B.ParticleSystem('',200,scene);p.particleTexture=white;p.emitter=o.m.position;
+              p.minSize=.05;p.maxSize=kind=='Smoke'?.35:.15;p.emitRate=80;p.minLifeTime=.3;p.maxLifeTime=1;
+              const c=kind=='Fire'?[1,.5,0]:kind=='Smoke'?[.4,.4,.4]:[1,1,.6];p.color1=p.color2=new B.Color4(...c,1);p.colorDead=new B.Color4(...c,0);
+              p.direction1=new B.Vector3(-.5,1,-.5);p.direction2=new B.Vector3(.5,2,.5);p.start();
+            }
+            p.emitRate=on?80:0;
+          };
+          E.drop=n=>{if(fxs[n]){fxs[n].dispose();delete fxs[n]}};
+          E.boom=(x,y,z,r)=>{for(const o of Object.values(objs))if(!o.anchored&&Math.hypot(o.x-x,o.y-y,o.z-z)<r)o.vy=12};
+          E.spawnAt=id=>{const o=objs[id];if(o&&player)player.position.set(o.x,o.y+o.sy/2+1,o.z)};
+          scene.onPointerObservable.add(e=>{const m=e.pickInfo&&e.pickInfo.pickedMesh;if(playing&&e.type==B.PointerEventTypes.POINTERTAP&&m&&m.oid)L_click(m.oid)});
+          scene.onBeforeRenderObservable.add(()=>{if(!playing){Object.keys(fxs).forEach(E.drop);E.ws=E.jp=undefined}});
+          const API4=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,clicks,remotes,tweens,n={},{},{},{},0
+          local function signal(list) return {Connect=function(_,f) list[#list+1]=f end} end
+          local function obj(class)
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,key="fx"..n}
+            function o.Destroy() o.gone=true E:drop(o.key) end
+            return o
+          end
+          local make={}
+          for _,c in ipairs{"BoolValue","BrickColorValue","CFrameValue","Color3Value","IntValue","NumberValue","ObjectValue","StringValue","Vector3Value","Folder","Model","Configuration"} do make[c]=function() end end
+          make.BoolValue=function(o) o.Value=false end
+          make.IntValue=function(o) o.Value=0 end
+          make.NumberValue=make.IntValue
+          make.StringValue=function(o) o.Value="" end
+          make.BindableEvent=function(o)
+            local l={} o.Event=signal(l)
+            function o.Fire(_,...) for _,f in ipairs(l) do task.spawn(f,...) end end
+          end
+          make.RemoteEvent=function(o)
+            local l={} o.OnServerEvent=signal(l) o.OnClientEvent=o.OnServerEvent
+            remotes[#remotes+1]={o,l}
+            local function send(_,m) network:Send("RE|"..o.Name.."|"..tostring(m)) end
+            o.FireServer,o.FireAllClients=send,send
+          end
+          network.Received:Connect(function(m)
+            local name,v=tostring(m):match("^RE|(.-)|(.*)$")
+            for _,r in ipairs(remotes) do if r[1].Name==name then for _,f in ipairs(r[2]) do task.spawn(f,v) end end end
+          end)
+          make.ClickDetector=function(o) o.list={} o.MouseClick=signal(o.list) clicks[#clicks+1]=o end
+          make.PointLight=function(o) o.Range,o.Brightness,o.Color=12,1,Color3.fromRGB(255,255,255) end
+          make.Fire=function() end
+          make.Smoke=function() end
+          make.Sparkles=function() end
+          make.Humanoid=function(o) o.WalkSpeed,o.JumpPower=16,50 end
+          make.Explosion=function(o) o.Position,o.BlastRadius=Vector3.zero,4 end
+          Instance={new=function(class,parent)
+            if class=="SpawnLocation" then
+              local p=prev("Part",parent) p.Size=Vector3.new(4,0.4,4) task.defer(function() E:spawnAt(p._id) end) return p
+            end
+            if not make[class] then return prev(class,parent) end
+            local o=obj(class) make[class](o) o.Parent=parent live[#live+1]=o
+            return o
+          end}
+          local h=Instance.new("Humanoid")
+          get(game,"Players").LocalPlayer.Character.Humanoid=h
+          TweenInfo={new=function(t) return {Time=t or 1} end}
+          local TweenService={Create=function(_,part,info,goal)
+            return {Play=function() local from={} for k in pairs(goal) do from[k]=part[k] or Vector3.new(1,1,1) end tweens[#tweens+1]={p=part,i=info,g=goal,f=from,t=0} end}
+          end}
+          local Debris={AddItem=function(_,x,t) task.delay(t or 10,function() x:Destroy() end) end}
+          function game.GetService(self,s)
+            if s=="TweenService" then return TweenService end
+            if s=="Debris" then return Debris end
+            return get(self,s)
+          end
+          get(game,"RunService").Heartbeat:Connect(function(dt)
+            for i=#tweens,1,-1 do
+              local w=tweens[i] w.t=w.t+dt
+              local a=math.min(1,w.t/math.max(w.i.Time,0.01))
+              for k,v in pairs(w.g) do
+                if k=="Position" or k=="Size" or k=="Orientation" then w.p[k]=w.f[k]+(v-w.f[k])*a end
+              end
+              if a==1 then table.remove(tweens,i) end
+            end
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              if o.gone then
+              elseif c=="Humanoid" and o==h then E:stat(o.WalkSpeed,o.JumpPower)
+              elseif c=="Explosion" and p then
+                E:boom(o.Position.X,o.Position.Y,o.Position.Z,o.BlastRadius) o.gone=true
+              elseif p and p._id then
+                if c=="PointLight" then E:light(o.key,p._id,o.Range,o.Brightness,o.Color[1],o.Color[2],o.Color[3])
+                elseif c=="Fire" or c=="Smoke" or c=="Sparkles" then E:particles(o.key,p._id,c,o.Enabled) end
+              end
+            end
+          end)
+          require("js").global.L_click=function(_,id)
+            for _,c in ipairs(clicks) do if c.Parent and c.Parent._id==id then for _,f in ipairs(c.list) do task.spawn(f) end end end
+          end
+          `;
+          EOF
+          cat > app/src/main/assets/c.js <<'EOF'
+          // GUI, силы, свет
+          const uis={},extra={};
+          E.ui=(key,cls,text,x,y,w,h,vis)=>{
+            let e=uis[key];
+            if(!e){
+              e=uis[key]=document.createElement(cls=='TextButton'?'button':'div');
+              e.style.cssText='position:fixed;overflow:hidden;text-align:center;background:#35295fdd;color:#fff';
+              e.onclick=()=>L_ui(key);document.body.append(e);
+            }
+            if(e.textContent!==text)e.textContent=text;
+            Object.assign(e.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px',display:vis?'block':'none'});
+          };
+          E.outline=(id,r,g,b,on)=>{const o=objs[id];if(o){o.m.renderOutline=on;o.m.outlineWidth=.08;o.m.outlineColor=new B.Color3(r/255,g/255,b/255)}};
+          E.spot=(key,id,range,bright)=>{
+            const o=objs[id];if(!o)return;
+            const l=extra[key]||(extra[key]=new B.SpotLight('',o.m.position,B.Vector3.Down(),1.2,2,scene));
+            l.position.copyFrom(o.m.position);l.range=range;l.intensity=bright;
+          };
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;
+            for(const k in uis){uis[k].remove();delete uis[k]}
+            for(const k in extra){extra[k].dispose();delete extra[k]}
+          });
+          const API5=`
+          local E=require("js").global.E
+          local prev=Instance.new
+          local live,n={},0
+          local make={}
+          UDim2={new=function(a,b,c,d) return {a or 0,b or 0,c or 0,d or 0} end,fromOffset=function(x,y) return {0,x,0,y} end}
+          make.ScreenGui=function() end
+          local function gui(o) o.Text,o.Visible,o.Position,o.Size="",true,UDim2.fromOffset(100,100),UDim2.fromOffset(160,44) end
+          make.TextLabel,make.Frame=gui,gui
+          make.TextButton=function(o)
+            gui(o) local l={} o.list=l
+            o.MouseButton1Click={Connect=function(_,f) l[#l+1]=f end}
+            o.Activated=o.MouseButton1Click
+          end
+          make.BodyVelocity=function(o) o.Velocity=Vector3.zero end
+          make.LinearVelocity=function(o) o.VectorVelocity=Vector3.zero end
+          make.BodyAngularVelocity=function(o) o.AngularVelocity=Vector3.zero end
+          make.BodyPosition=function(o) o.Position=Vector3.zero end
+          make.Highlight=function(o) o.OutlineColor=Color3.fromRGB(255,255,0) end
+          make.SpotLight=function(o) o.Range,o.Brightness=16,2 end
+          make.WeldConstraint=function() end
+          make.Sound=function(o)
+            o.Volume,o.Looped,o.Frequency,o.TimeLength=0.5,false,440,0.5
+            function o.Stop() if o.id then E:hush(o.id) o.id=nil end end
+            function o.Play() o.Stop() o.id=E:tone(o.Frequency,o.Volume,o.TimeLength,o.Looped) end
+          end
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="g"..n}
+            function o.Destroy() o.gone=true o.Parent=nil end
+            make[class](o) live[#live+1]=o
+            return o
+          end}
+          game:GetService("Players").LocalPlayer.PlayerGui={}
+          game:GetService("RunService").Heartbeat:Connect(function(dt)
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              local part=p and p._id and p
+              if c=="TextLabel" or c=="TextButton" or c=="Frame" then
+                local a,s=o.Position,o.Size
+                E:ui(o.key,c,o.Text,a[2],a[4],s[2],s[4],o.Visible and p~=nil)
+              elseif c=="LinearVelocity" then
+                local q=o.Attachment0 and o.Attachment0.Parent
+                if q and o.Enabled then q.Position=q.Position+o.VectorVelocity*dt end
+              elseif c=="WeldConstraint" and o.Enabled and o.Part0 and o.Part1 then
+                o.offset=o.offset or o.Part1.Position-o.Part0.Position
+                o.Part1.Position=o.Part0.Position+o.offset
+              elseif part then
+                if c=="BodyVelocity" then part.Position=part.Position+o.Velocity*dt
+                elseif c=="BodyAngularVelocity" then E:spin(part._id,o.AngularVelocity.X*dt,o.AngularVelocity.Y*dt,o.AngularVelocity.Z*dt)
+                elseif c=="BodyPosition" then part.Position=part.Position+(o.Position-part.Position)*math.min(1,dt*4)
+                elseif c=="Highlight" then E:outline(part._id,o.OutlineColor[1],o.OutlineColor[2],o.OutlineColor[3],o.Enabled)
+                elseif c=="SpotLight" then E:spot(o.key,part._id,o.Range,o.Brightness) end
+              end
+            end
+          end)
+          require("js").global.L_ui=function(_,key)
+            for _,o in ipairs(live) do if o.key==key and o.list then for _,f in ipairs(o.list) do task.spawn(f) end end end
+          end
+          `;
+          EOF
+          cat > app/src/main/assets/d.js <<'EOF'
+          // Сервисы, свет, камера, лучи
+          const lines={},light=scene.lights[0];
+          E.dsSet=(k,v)=>{localStorage['ds:'+k]=v};
+          E.dsGet=k=>localStorage['ds:'+k]??'';
+          E.day=(t,b)=>{const k=Math.max(.08,Math.sin((t-6)/12*Math.PI));light.intensity=b*.5*k;scene.clearColor=new B.Color4(.45*k,.7*k,.95*k,1)};
+          E.fov=v=>{cam.fov=v*Math.PI/180};
+          E.beam=(key,x,y,z,a,b,c,on)=>{
+            const points=[new B.Vector3(x,y,z),new B.Vector3(a,b,c)];
+            lines[key]=B.MeshBuilder.CreateLines('',{points,updatable:true,instance:lines[key]},scene);
+            lines[key].setEnabled(on);lines[key].isPickable=false;
+          };
+          E.trail=(key,id,on)=>{
+            const o=objs[id];if(!o)return;
+            if(!lines[key]){lines[key]=new B.TrailMesh('',o.m,scene,.15,40,true);lines[key].isPickable=false}
+            lines[key].setEnabled(on);
+          };
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;
+            for(const k in lines){lines[k].dispose();delete lines[k]}
+            light.intensity=1;cam.fov=.8;scene.clearColor=new B.Color4(.45,.7,.95,1);
+          });
+          const API6=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,jumps,n={},{},0
+          local function signal(l) return {Connect=function(_,f) l[#l+1]=f end} end
+          local make={}
+          make.Beam=function() end
+          make.Trail=function() end
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="l"..n}
+            function o.Destroy() o.gone=true o.Enabled=false end
+            live[#live+1]=o
+            return o
+          end}
+          local lighting={ClassName="Lighting",ClockTime=12,Brightness=2}
+          game.Lighting=lighting
+          local camera={ClassName="Camera",FieldOfView=46}
+          workspace.CurrentCamera=camera
+          local DSS={GetDataStore=function(_,name)
+            local function key(k) return tostring(name).."/"..tostring(k) end
+            local d={}
+            function d.SetAsync(_,k,v) E:dsSet(key(k),type(v):sub(1,1)..tostring(v)) end
+            function d.GetAsync(_,k)
+              local raw=E:dsGet(key(k))
+              if raw=="" then return nil end
+              local t,v=raw:sub(1,1),raw:sub(2)
+              if t=="n" then return tonumber(v) elseif t=="b" then return v=="true" end
+              return v
+            end
+            function d.IncrementAsync(_,k,by) local v=(d:GetAsync(k) or 0)+(by or 1) d:SetAsync(k,v) return v end
+            return d
+          end}
+          local UIS={JumpRequest=signal(jumps),TouchEnabled=true,KeyboardEnabled=false}
+          local chat={}
+          local received={}
+          chat.MessageReceived=signal(received)
+          local function show(m) print("Чат: "..m) for _,f in ipairs(received) do task.spawn(f,{Text=m}) end end
+          function chat.SendAsync(_,m) show(tostring(m)) network:Send("CHAT|"..tostring(m)) end
+          network.Received:Connect(function(m) local t=tostring(m):match("^CHAT|(.*)$") if t then show(t) end end)
+          function game.GetService(self,s)
+            if s=="DataStoreService" then return DSS end
+            if s=="UserInputService" then return UIS end
+            if s=="TextChatService" then return chat end
+            if s=="Lighting" then return lighting end
+            return get(self,s)
+          end
+          Random={new=function(seed)
+            if seed then math.randomseed(math.floor(seed)) end
+            return {NextNumber=function(_,a,b) a,b=a or 0,b or 1 return a+math.random()*(b-a) end,
+              NextInteger=function(_,a,b) return math.random(a,b) end}
+          end}
+          get(game,"RunService").Heartbeat:Connect(function()
+            E:day(lighting.ClockTime,lighting.Brightness)
+            E:fov(camera.FieldOfView)
+            for _,o in ipairs(live) do
+              if o.ClassName=="Beam" and o.Attachment0 and o.Attachment1 then
+                local a,b=o.Attachment0.WorldPosition,o.Attachment1.WorldPosition
+                E:beam(o.key,a.X,a.Y,a.Z,b.X,b.Y,b.Z,o.Enabled)
+              elseif o.ClassName=="Trail" and o.Parent and o.Parent._id then E:trail(o.key,o.Parent._id,o.Enabled) end
+            end
+          end)
+          require("js").global.L_jump=function() for _,f in ipairs(jumps) do task.spawn(f) end end
+          `;
+          document.querySelector('[data-k="j"]').addEventListener('pointerdown',()=>{if(playing)L_jump()});
+          EOF
+          cat > app/src/main/assets/e.js <<'EOF'
+          // Подсказки, скругления, меши, гравитация
+          const prompts={};
+          E.prompt=(key,text,vis)=>{
+            let e=prompts[key];
+            if(!e){
+              e=prompts[key]=document.createElement('button');
+              e.style.cssText='position:fixed;left:40%;bottom:90px';e.onclick=()=>L_prompt(key);document.body.append(e);
+            }
+            e.textContent=text;e.style.display=vis?'block':'none';
+          };
+          E.round=(key,r)=>{if(uis[key])uis[key].style.borderRadius=r+'px'};
+          E.meshScale=(id,x,y,z)=>{const o=objs[id];if(o)o.m.scaling.set(o.sx*x,o.sy*y,o.sz*z)};
+          E.gravity=v=>{E.g=v*20/196.2};
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;E.g=undefined;for(const k in prompts){prompts[k].remove();delete prompts[k]}});
+          const API7=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,prompts,n={},{},0
+          local function signal(l) return {Connect=function(_,f) l[#l+1]=f end} end
+          local make={}
+          make.ProximityPrompt=function(o)
+            o.ActionText,o.MaxActivationDistance="Действие",10
+            local l={} o.list=l o.Triggered=signal(l) prompts[o.key]=o
+          end
+          make.SelectionBox=function() end
+          make.UICorner=function(o) o.CornerRadius=8 end
+          make.BlockMesh=function(o) o.Scale=Vector3.new(1,1,1) end
+          make.SpecialMesh=make.BlockMesh
+          make.Team=function(o) o.TeamColor=BrickColor.new("White") end
+          local teams={}
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="p"..n}
+            function o.Destroy() o.gone=true o.Parent=nil end
+            make[class](o) live[#live+1]=o
+            if class=="Team" then teams[#teams+1]=o end
+            return o
+          end}
+          local tags,added={},{}
+          local CS={
+            AddTag=function(_,x,t)
+              tags[t]=tags[t] or {}
+              if not table.find(tags[t],x) then table.insert(tags[t],x) for _,f in ipairs(added[t] or {}) do task.spawn(f,x) end end
+            end,
+            RemoveTag=function(_,x,t) local i=tags[t] and table.find(tags[t],x) if i then table.remove(tags[t],i) end end,
+            HasTag=function(_,x,t) return tags[t]~=nil and table.find(tags[t],x)~=nil end,
+            GetTagged=function(_,t) return table.clone(tags[t] or {}) end,
+            GetInstanceAddedSignal=function(_,t) added[t]=added[t] or {} return signal(added[t]) end}
+          local Teams={GetTeams=function() return table.clone(teams) end}
+          function game.GetService(self,s)
+            if s=="CollectionService" then return CS end
+            if s=="Teams" then return Teams end
+            return get(self,s)
+          end
+          workspace.Gravity=196.2
+          get(game,"RunService").Heartbeat:Connect(function()
+            E:gravity(workspace.Gravity)
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              if c=="ProximityPrompt" then
+                local near=false
+                if p and p._id and o.Enabled then local q=p.Position near=E:dist(q.X,q.Y,q.Z)<=o.MaxActivationDistance*0.4 end
+                E:prompt(o.key,o.ActionText,near)
+              elseif c=="UICorner" and p and p.key then E:round(p.key,o.CornerRadius)
+              elseif c=="SelectionBox" and o.Adornee then E:outline(o.Adornee._id,30,160,255,o.Parent~=nil)
+              elseif (c=="BlockMesh" or c=="SpecialMesh") and p and p._id then E:meshScale(p._id,o.Scale.X,o.Scale.Y,o.Scale.Z) end
+            end
+          end)
+          require("js").global.L_prompt=function(_,key) local o=prompts[key] if o then for _,f in ipairs(o.list) do task.spawn(f) end end end
+          `;
+          EOF
+          cat > app/src/main/assets/f.js <<'EOF'
+          // Силы, связи, эффекты
+          const bars={};
+          let glow,post;
+          E.glow=(i,on)=>{if(!glow)glow=new B.GlowLayer('g',scene);glow.intensity=on?i:0};
+          E.color=(c,s)=>{
+            if(!post){post=scene.imageProcessingConfiguration;post.colorCurves=new B.ColorCurves()}
+            post.contrast=1+c;post.colorCurvesEnabled=true;post.colorCurves.globalSaturation=s*100;
+          };
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;
+            if(glow){glow.dispose();glow=null}
+            if(post){post.contrast=1;post.colorCurvesEnabled=false}
+          });
+          const API8=`
+          local E=require("js").global.E
+          local prev=Instance.new
+          local live,n={},0
+          local make={}
+          make.VectorForce=function(o) o.Force=Vector3.zero end
+          make.Torque=function(o) o.Torque=Vector3.zero end
+          make.LineForce=function(o) o.Magnitude=10 end
+          make.RopeConstraint=function(o) o.Length=5 end
+          make.RodConstraint=make.RopeConstraint
+          make.SpringConstraint=function(o) o.FreeLength,o.Stiffness=4,5 end
+          make.BloomEffect=function(o) o.Intensity=0.6 end
+          make.ColorCorrectionEffect=function(o) o.Contrast,o.Saturation=0,0 end
+          make.SurfaceLight=function(o) o.Range,o.Brightness,o.Color=10,1,Color3.fromRGB(255,255,255) end
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="f"..n,v=Vector3.zero}
+            function o.Destroy() o.gone=true o.Enabled=false E:drop(o.key) end
+            make[class](o) live[#live+1]=o
+            return o
+          end}
+          game:GetService("RunService").Heartbeat:Connect(function(dt)
+            for _,o in ipairs(live) do
+              local c,a,b=o.ClassName,o.Attachment0,o.Attachment1
+              local p=a and a.Parent
+              if o.gone then
+              elseif c=="BloomEffect" then E:glow(o.Intensity,o.Enabled)
+              elseif c=="ColorCorrectionEffect" then if o.Enabled then E:color(o.Contrast,o.Saturation) end
+              elseif c=="SurfaceLight" then
+                local q=o.Parent
+                if q and q._id then E:light(o.key,q._id,o.Range,o.Enabled and o.Brightness or 0,o.Color[1],o.Color[2],o.Color[3]) end
+              elseif not (o.Enabled and p) then
+              elseif c=="VectorForce" then o.v=o.v+o.Force*(dt/10) p.Position=p.Position+o.v*dt
+              elseif c=="Torque" then o.v=o.v+o.Torque*(dt/10) E:spin(p._id,o.v.X*dt,o.v.Y*dt,o.v.Z*dt)
+              elseif b and b.Parent then
+                local d=b.WorldPosition-a.WorldPosition
+                local m=d.Magnitude
+                if m>0.01 then
+                  local u=d/m
+                  if c=="LineForce" then p.Position=p.Position+u*math.min(m,o.Magnitude*dt)
+                  elseif c=="RodConstraint" or (c=="RopeConstraint" and m>o.Length) then p.Position=p.Position+u*(m-o.Length)
+                  elseif c=="SpringConstraint" then
+                    o.v=(o.v+u*((m-o.FreeLength)*o.Stiffness*dt))*0.96
+                    p.Position=p.Position+o.v*dt
+                  end
+                end
+              end
+            end
+          end)
+          `;
+          EOF
+          cat > app/src/main/assets/g.js <<'EOF'
+          // Клинья, оформление GUI, вибрация
+          const mesh0=mesh;
+          mesh=o=>{
+            if(o.shape!='wedge')return mesh0(o);
+            const m=B.MeshBuilder.CreatePolyhedron('',{custom:{
+              vertex:[[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5],[-.5,.5,.5],[.5,.5,.5]],
+              face:[[0,1,2,3],[3,2,5,4],[0,4,5,1],[0,3,4],[1,5,2]]}},scene);
+            m.material=new B.StandardMaterial('',scene);m.material.backFaceCulling=false;m.oid=o.id;o.m=m;sync(o);
+          };
+          E.wedge=id=>{const o=objs[id];if(o){o.shape='wedge';o.m.dispose();mesh(o)}};
+          E.style=(key,prop,value)=>{if(uis[key])uis[key].style[prop]=value};
+          E.vibrate=ms=>{if(navigator.vibrate)navigator.vibrate(ms)};
+          const API9=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,n={},0
+          local function signal(l) return {Connect=function(_,f) l[#l+1]=f end} end
+          local make={}
+          make.UIStroke=function(o) o.Thickness,o.Color=2,Color3.fromRGB(255,255,255) end
+          make.UIGradient=function(o) o.Color0,o.Color1=Color3.fromRGB(224,71,140),Color3.fromRGB(53,41,95) end
+          make.UIScale=function(o) o.Scale=1 end
+          make.UIPadding=function(o) o.Padding=8 end
+          make.BindableFunction=function(o) function o.Invoke(_,...) if o.OnInvoke then return o.OnInvoke(...) end end end
+          Instance={new=function(class,parent)
+            if class=="WedgePart" then local p=prev("Part",parent) p.ClassName=class E:wedge(p._id) return p end
+            if class=="TrussPart" then local p=prev("Part",parent) p.ClassName=class p.Size=Vector3.new(2,6,2) return p end
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="s"..n}
+            function o.Destroy() o.gone=true o.Parent=nil end
+            make[class](o) live[#live+1]=o
+            return o
+          end}
+          local haptic={SetMotor=function(_,input,motor,value) if (value or 0)>0 then E:vibrate(value*200) end end}
+          local logs={}
+          local oldPrint,listeners=print,{}
+          local LogService={MessageOut=signal(listeners),GetLogHistory=function() return table.clone(logs) end}
+          print=function(...)
+            oldPrint(...)
+            local t={} for i=1,select("#",...) do t[i]=tostring((select(i,...))) end
+            local m=table.concat(t," ") logs[#logs+1]={message=m}
+            if #logs>100 then table.remove(logs,1) end
+            for _,f in ipairs(listeners) do f(m) end
+          end
+          function game.GetService(self,s)
+            if s=="HapticService" then return haptic end
+            if s=="LogService" then return LogService end
+            return get(self,s)
+          end
+          local function css(c) return "rgb("..c[1]..","..c[2]..","..c[3]..")" end
+          get(game,"RunService").Heartbeat:Connect(function()
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              if p and p.key then
+                if c=="UIStroke" then E:style(p.key,"border",o.Thickness.."px solid "..css(o.Color))
+                elseif c=="UIGradient" then E:style(p.key,"background","linear-gradient("..css(o.Color0)..","..css(o.Color1)..")")
+                elseif c=="UIScale" then E:style(p.key,"transform","scale("..o.Scale..")")
+                elseif c=="UIPadding" then E:style(p.key,"padding",o.Padding.."px") end
+              end
+            end
+          end)
+          `;
+          EOF
+          cat > app/src/main/assets/i.js <<'EOF'
+          // Размытие, фигуры-украшения, силы, эффекты звука
+          const ads={};
+          E.blur=v=>{$('c').style.filter=v>0?'blur('+v/4+'px)':''};
+          E.adorn=(key,shape,id,sx,sy,sz,r,g,b,alpha,vis)=>{
+            const o=objs[id];if(!o)return;let m=ads[key];
+            if(!m){
+              m=ads[key]=shape=='Box'?B.MeshBuilder.CreateBox('',{},scene):shape=='Sphere'?B.MeshBuilder.CreateSphere('',{},scene):
+                B.MeshBuilder.CreateCylinder('',{height:1,diameter:1,diameterTop:shape=='Cone'?0:1},scene);
+              m.material=new B.StandardMaterial('',scene);m.isPickable=false;
+            }
+            m.position.copyFrom(o.m.position);m.scaling.set(sx,sy,sz);
+            m.material.diffuseColor=new B.Color3(r/255,g/255,b/255);m.material.alpha=alpha;m.setEnabled(vis);
+          };
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;E.blur(0);for(const k in ads){ads[k].dispose();delete ads[k]}});
+          const API10=`
+          local E=require("js").global.E
+          local prev=Instance.new
+          local live,n={},0
+          local make={}
+          make.BlurEffect=function(o) o.Size=24 end
+          make.BodyForce=function(o) o.Force=Vector3.zero end
+          make.BodyThrust=make.BodyForce
+          make.BodyGyro=function(o) o.CFrame=CFrame.Angles(0,0,0) end
+          local function adorn(o) o.Color3,o.Transparency,o.Visible,o.Size=Color3.fromRGB(13,105,172),0.5,true,Vector3.new(2,2,2) end
+          make.BoxHandleAdornment=adorn
+          make.SphereHandleAdornment=adorn
+          make.ConeHandleAdornment=adorn
+          make.CylinderHandleAdornment=adorn
+          make.CylinderMesh=function(o) o.Scale=Vector3.one end
+          make.ChorusSoundEffect=function(o) o.Rate,o.Depth,o.Mix=1.5,0.5,0.5 end
+          make.CompressorSoundEffect=function(o) o.Threshold,o.Ratio=-40,8 end
+          make.DistortionSoundEffect=function(o) o.Level=0.75 end
+          make.EchoSoundEffect=function(o) o.Delay,o.Feedback=0.3,0.5 end
+          make.EqualizerSoundEffect=function(o) o.LowGain,o.MidGain,o.HighGain=-20,-10,0 end
+          make.FlangeSoundEffect=function(o) o.Rate,o.Depth,o.Mix=5,0.45,0.5 end
+          make.PitchShiftSoundEffect=function(o) o.Octave=1.25 end
+          make.ReverbSoundEffect=function(o) o.DecayTime,o.WetLevel=1.5,0.5 end
+          make.TremoloSoundEffect=function(o) o.Frequency,o.Depth=5,1 end
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="a"..n,v=Vector3.zero}
+            make[class](o) live[#live+1]=o
+            function o.Destroy() o.gone=true o.Enabled=false o.Visible=false end
+            return o
+          end}
+          game:GetService("RunService").Heartbeat:Connect(function(dt)
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              local part=p and p._id and p
+              local target=o.Adornee or part
+              local on=o.Enabled and not o.gone
+              if c:find("Adornment") then
+                if target and target._id then
+                  local s,k=o.Size,o.Color3
+                  if c=="SphereHandleAdornment" and o.Radius then s=Vector3.one*(o.Radius*2) end
+                  E:adorn(o.key,c:match("^%u%l+"),target._id,s.X,s.Y,s.Z,k[1],k[2],k[3],1-o.Transparency,o.Visible and p~=nil)
+                end
+              elseif not on then
+              elseif c=="BlurEffect" then E:blur(o.Size)
+              elseif (c=="BodyForce" or c=="BodyThrust") and part then o.v=o.v+o.Force*(dt/10) part.Position=part.Position+o.v*dt
+              elseif c=="BodyGyro" and part then part.Orientation=o.CFrame.Orientation or Vector3.zero
+              elseif c=="CylinderMesh" and part then part.Shape=Enum.PartType.Cylinder E:meshScale(part._id,o.Scale.X,o.Scale.Y,o.Scale.Z)
+              elseif c=="ChorusSoundEffect" then E:fx("AudioChorus",o.Rate,o.Depth,o.Mix)
+              elseif c=="CompressorSoundEffect" then E:fx("AudioCompressor",o.Threshold,o.Ratio)
+              elseif c=="DistortionSoundEffect" then E:fx("AudioDistortion",o.Level)
+              elseif c=="EchoSoundEffect" then E:echo(o.Delay,o.Feedback)
+              elseif c=="EqualizerSoundEffect" then E:fx("AudioEqualizer",o.LowGain,o.MidGain,o.HighGain)
+              elseif c=="FlangeSoundEffect" then E:fx("AudioFlanger",o.Rate,o.Depth,o.Mix)
+              elseif c=="PitchShiftSoundEffect" then E:fx("AudioPitchShifter",o.Octave)
+              elseif c=="ReverbSoundEffect" then E:fx("AudioReverb",o.DecayTime,o.WetLevel)
+              elseif c=="TremoloSoundEffect" then E:fx("AudioTremolo",o.Frequency,o.Depth) end
+            end
+          end)
+          `;
+          EOF
+          cat > app/src/main/assets/j.js <<'EOF'
+          // Соединения, щит, транспорт, кнопки действий
+          let shield=null;const acts={};
+          E.shield=on=>{
+            if(!player)return;
+            if(!shield||shield.isDisposed()){
+              shield=B.MeshBuilder.CreateSphere('',{diameter:2.6},scene);shield.isPickable=false;
+              shield.material=new B.StandardMaterial('',scene);shield.material.alpha=.3;shield.material.emissiveColor=new B.Color3(.3,.6,1);
+            }
+            shield.position.copyFrom(player.position);shield.setEnabled(on);
+          };
+          E.joy=a=>a=='x'?jx:-jy;
+          E.carry=(x,y,z)=>{if(player)player.position.set(x,y,z)};
+          E.action=(name,i)=>{
+            if(acts[name])return;const e=acts[name]=document.createElement('button');
+            e.textContent=name;e.style.cssText='position:fixed;right:110px;bottom:'+(30+i*46)+'px';e.onclick=()=>L_action(name);document.body.append(e);
+          };
+          E.unaction=name=>{if(acts[name]){acts[name].remove();delete acts[name]}};
+          E.corner=id=>{const o=objs[id];if(o){o.shape='corner';o.m.dispose();mesh(o)}};
+          const mesh1=mesh;
+          mesh=o=>{
+            if(o.shape!='corner')return mesh1(o);
+            const m=B.MeshBuilder.CreatePolyhedron('',{custom:{
+              vertex:[[-.5,-.5,-.5],[.5,-.5,-.5],[.5,-.5,.5],[-.5,-.5,.5],[.5,.5,.5]],
+              face:[[0,1,2,3],[0,4,1],[1,4,2],[2,4,3],[3,4,0]]}},scene);
+            m.material=new B.StandardMaterial('',scene);m.material.backFaceCulling=false;m.oid=o.id;o.m=m;sync(o);
+          };
+          scene.onBeforeRenderObservable.add(()=>{if(playing)return;if(shield){shield.dispose();shield=null}Object.keys(acts).forEach(E.unaction)});
+          const API11=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,n,actions,count={},0,{},0
+          local make={}
+          local function weld() end
+          make.Weld,make.ManualWeld,make.Snap=weld,weld,weld
+          local function motor(o) o.DesiredAngle,o.CurrentAngle,o.MaxVelocity=0,0,0.1 end
+          make.Motor,make.Motor6D=motor,motor
+          make.HingeConstraint=function(o) o.ActuatorType,o.AngularVelocity="Enum.ActuatorType.Motor",0 end
+          make.PrismaticConstraint=function(o) o.TargetPosition,o.Speed,o.Axis,o.at=0,2,Vector3.new(1,0,0),0 end
+          make.BallSocketConstraint=function() end
+          make.ForceField=function(o) o.Visible=true end
+          Instance={new=function(class,parent)
+            if class=="CornerWedgePart" then local p=prev("Part",parent) p.ClassName=class E:corner(p._id) return p end
+            if class=="VehicleSeat" then
+              local p=prev("Part",parent) p.ClassName=class p.Size=Vector3.new(2,0.5,2) p.MaxSpeed=8
+              live[#live+1]=p return p
+            end
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="j"..n}
+            function o.Destroy() o.gone=true o.Parent=nil o.Enabled=false end
+            make[class](o) live[#live+1]=o
+            return o
+          end}
+          local CAS={
+            BindAction=function(_,name,f) actions[name]=f count=count+1 E:action(name,count%4) end,
+            UnbindAction=function(_,name) actions[name]=nil E:unaction(name) end}
+          function game.GetService(self,s)
+            if s=="ContextActionService" then return CAS end
+            return get(self,s)
+          end
+          local character=get(game,"Players").LocalPlayer.Character
+          get(game,"RunService").Heartbeat:Connect(function(dt)
+            for _,o in ipairs(live) do
+              local c,a,b=o.ClassName,o.Attachment0,o.Attachment1
+              local q=b and b.Parent
+              if o.gone then
+              elseif c=="VehicleSeat" then
+                local p=o.Position
+                if E:dist(p.X,p.Y+1,p.Z)<1.8 then
+                  local d=Vector3.new(E:joy("x"),0,E:joy("y"))*(o.MaxSpeed*dt)
+                  o.Position=p+d
+                  E:carry(p.X+d.X,p.Y+1.15,p.Z+d.Z)
+                end
+              elseif c=="Weld" or c=="ManualWeld" or c=="Snap" or c=="Motor" or c=="Motor6D" then
+                local x,y=o.Part0,o.Part1
+                if x and y and o.Enabled then
+                  o.offset=o.offset or y.Position-x.Position
+                  y.Position=x.Position+o.offset
+                  if o.DesiredAngle then
+                    local d=o.DesiredAngle-o.CurrentAngle
+                    o.CurrentAngle=o.CurrentAngle+math.clamp(d,-o.MaxVelocity*dt*60,o.MaxVelocity*dt*60)
+                    y.Orientation=x.Orientation+Vector3.new(0,0,math.deg(o.CurrentAngle))
+                  end
+                end
+              elseif c=="ForceField" then E:shield(o.Visible and o.Parent==character)
+              elseif o.Enabled and a and q then
+                if c=="HingeConstraint" then E:spin(q._id,0,o.AngularVelocity*dt,0)
+                elseif c=="PrismaticConstraint" then
+                  o.at=o.at+math.clamp(o.TargetPosition-o.at,-o.Speed*dt,o.Speed*dt)
+                  q.Position=a.WorldPosition+o.Axis*o.at-b.Position
+                elseif c=="BallSocketConstraint" then q.Position=a.WorldPosition-b.Position end
+              end
+            end
+          end)
+          require("js").global.L_action=function(_,name) if actions[name] then task.spawn(actions[name],name,"Enum.UserInputState.Begin") end end
+          `;
+          EOF
+          cat > app/src/main/assets/k.js <<'EOF'
+          // Поля ввода, ограничения GUI, линии
+          E.box=(key,hint,x,y,w,h,vis)=>{
+            let e=uis[key];
+            if(!e){e=uis[key]=document.createElement('input');e.style.position='fixed';document.body.append(e)}
+            e.placeholder=hint;
+            Object.assign(e.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px',display:vis?'block':'none'});
+            return e.value;
+          };
+          E.guid=()=>'10000000-1000-4000-8000-100000000000'.replace(/[018]/g,c=>(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16));
+          E.encode=t=>encodeURIComponent(t);
+          const API12=`
+          local E=require("js").global.E
+          local prev,get=Instance.new,game.GetService
+          local live,n={},0
+          local make={}
+          local function ranged(o)
+            local value=0
+            o.Value=nil o.MinValue,o.MaxValue=0,10
+            setmetatable(o,{__index=function(_,k) if k=="Value" then return math.clamp(value,o.MinValue,o.MaxValue) end end,
+              __newindex=function(t,k,v) if k=="Value" then value=v else rawset(t,k,v) end end})
+          end
+          make.IntConstrainedValue,make.DoubleConstrainedValue=ranged,ranged
+          make.RayValue=function(o) o.Value={Origin=Vector3.zero,Direction=Vector3.zero} end
+          local function text(o) o.Text="" end
+          make.Hint,make.Message=text,text
+          make.TextBox=function(o) o.Text,o.PlaceholderText,o.Visible,o.Position,o.Size="","",true,UDim2.fromOffset(100,160),UDim2.fromOffset(160,30) end
+          make.SelectionSphere=function() end
+          make.LineHandleAdornment=function(o) o.Length,o.Color3,o.Visible=3,Color3.fromRGB(13,105,172),true end
+          make.UIAspectRatioConstraint=function(o) o.AspectRatio=1 end
+          make.UISizeConstraint=function(o) o.MinSize,o.MaxSize=Vector2.new(0,0),Vector2.new(2000,2000) end
+          make.UITextSizeConstraint=function(o) o.MaxTextSize=20 end
+          Instance={new=function(class,parent)
+            if not make[class] then return prev(class,parent) end
+            n=n+1
+            local o={ClassName=class,Name=class,Enabled=true,Parent=parent,key="t"..n}
+            function o.Destroy() o.gone=true o.Parent=nil end
+            make[class](o) live[#live+1]=o
+            return o
+          end}
+          local http={GenerateGUID=function(_,wrap) local g=E:guid() return wrap==false and g or "{"..g.."}" end,
+            UrlEncode=function(_,t) return E:encode(t) end}
+          function game.GetService(self,s)
+            if s=="HttpService" then return http end
+            return get(self,s)
+          end
+          get(game,"RunService").Heartbeat:Connect(function()
+            for _,o in ipairs(live) do
+              local c,p=o.ClassName,o.Parent
+              if c=="Hint" or c=="Message" then
+                E:ui(o.key,"TextLabel",o.Text,0,c=="Hint" and 44 or 120,600,c=="Hint" and 24 or 60,p~=nil)
+              elseif c=="TextBox" then
+                local a,s=o.Position,o.Size
+                o.Text=E:box(o.key,o.PlaceholderText,a[2],a[4],s[2],s[4],o.Visible and p~=nil)
+              elseif c=="SelectionSphere" and o.Adornee then E:adorn(o.key,"Sphere",o.Adornee._id,2,2,2,30,160,255,0.3,p~=nil)
+              elseif c=="LineHandleAdornment" and o.Adornee then
+                local q,k=o.Adornee.Position,o.Color3
+                E:beam(o.key,q.X,q.Y,q.Z,q.X,q.Y,q.Z+o.Length,o.Visible and p~=nil)
+              elseif p and p.key then
+                if c=="UIAspectRatioConstraint" then E:style(p.key,"height",(p.Size[2]/o.AspectRatio).."px")
+                elseif c=="UISizeConstraint" then
+                  E:style(p.key,"minWidth",o.MinSize.X.."px") E:style(p.key,"minHeight",o.MinSize.Y.."px")
+                  E:style(p.key,"maxWidth",o.MaxSize.X.."px") E:style(p.key,"maxHeight",o.MaxSize.Y.."px")
+                elseif c=="UITextSizeConstraint" then E:style(p.key,"fontSize",o.MaxTextSize.."px") end
+              end
+            end
+          end)
+          `;
+          EOF
+      - name: Библиотеки
+        run: |
+          cd app/src/main/assets
+          C=https://cdn.jsdelivr.net/npm
+          for u in babylonjs@7.54.3/babylon.js blockly@11.2.2/blockly_compressed.js blockly@11.2.2/blocks_compressed.js blockly@11.2.2/lua_compressed.js blockly@11.2.2/msg/ru.js blockly@11.2.2/media/sprites.png fengari-web@0.1.4/dist/fengari-web.js; do
+            curl -fsSL -O "$C/$u"
+          done
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClubokEngine
+          path: app/build/outputs/apk/debug/app-debug.apk
